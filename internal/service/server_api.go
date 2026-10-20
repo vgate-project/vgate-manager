@@ -87,39 +87,17 @@ func (s *ServerService) FetchConfig(node *model.Node) (*wire.Config, error) {
 // reach this server through any of its virtual child IPs, eligibility is the
 // union over the node and its virtual children.
 func (s *ServerService) FetchUsers(nodeID string) ([]wire.User, error) {
-	// Collect the node itself plus its virtual children (id + level).
-	var siblings []struct {
-		ID    string `gorm:"column:id"`
-		Level int    `gorm:"column:level"`
-	}
-	if err := s.db.Model(&model.Node{}).Select("id", "level").
-		Where("id = ? OR parent_id = ?", nodeID, nodeID).
-		Scan(&siblings).Error; err != nil {
+	userIDs, err := s.servingUserIDs(nodeID)
+	if err != nil {
 		return nil, err
 	}
-
-	// Union the eligible user IDs across all siblings.
-	idSet := make(map[string]struct{})
-	for _, sib := range siblings {
-		ids, err := s.eligibleUserIDs(sib.ID, sib.Level)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range ids {
-			idSet[id] = struct{}{}
-		}
-	}
-	if len(idSet) == 0 {
+	if len(userIDs) == 0 {
 		return []wire.User{}, nil
-	}
-	userIDs := make([]string, 0, len(idSet))
-	for id := range idSet {
-		userIDs = append(userIDs, id)
 	}
 
 	var users []model.User
 	now := time.Now()
-	err := s.db.
+	err = s.db.
 		Where("users.id IN ?", userIDs).
 		Where("users.enabled = ?", true).
 		Where("users.email_verified = ?", true).
@@ -150,6 +128,86 @@ func (s *ServerService) FetchUsers(nodeID string) ([]wire.User, error) {
 		})
 	}
 	return result, nil
+}
+
+// FetchUsage returns per-user accounting snapshots (effective traffic cap and
+// manager-side used bytes) for the users a node serves — the same eligibility
+// and liveness filters as FetchUsers minus the quota filter, since the payload
+// itself tells the node when a user has crossed the cap. Served by
+// GET /server/usage; consumed by the node's local quota enforcement.
+func (s *ServerService) FetchUsage(nodeID string) ([]wire.UserUsage, error) {
+	userIDs, err := s.servingUserIDs(nodeID)
+	if err != nil {
+		return nil, err
+	}
+	if len(userIDs) == 0 {
+		return []wire.UserUsage{}, nil
+	}
+
+	var rows []struct {
+		Email             string
+		QuotaBytes        int64
+		TrafficQuotaBytes int64
+		UpTotal           int64
+		DownTotal         int64
+	}
+	now := time.Now()
+	err = s.db.Model(&model.User{}).
+		Select("users.email, users.quota_bytes, COALESCE(users.traffic_quota_bytes, 0) AS traffic_quota_bytes, users.up_total, users.down_total").
+		Where("users.id IN ?", userIDs).
+		Where("users.enabled = ?", true).
+		Where("users.email_verified = ?", true).
+		Where("users.expire_at IS NULL OR users.expire_at > ?", now).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	result := make([]wire.UserUsage, 0, len(rows))
+	for _, r := range rows {
+		quota := r.QuotaBytes
+		if quota != -1 {
+			quota += r.TrafficQuotaBytes
+		}
+		result = append(result, wire.UserUsage{
+			Email:      r.Email,
+			QuotaBytes: quota,
+			UsedBytes:  r.UpTotal + r.DownTotal,
+		})
+	}
+	return result, nil
+}
+
+// servingUserIDs returns the union of enabled, email-verified user IDs
+// eligible on the node itself or any of its virtual children (level tier or
+// an explicit user_nodes.override grant). Shared by FetchUsers and
+// FetchUsage; expiry and quota filtering is applied by the callers.
+func (s *ServerService) servingUserIDs(nodeID string) ([]string, error) {
+	// Collect the node itself plus its virtual children (id + level).
+	var siblings []struct {
+		ID    string `gorm:"column:id"`
+		Level int    `gorm:"column:level"`
+	}
+	if err := s.db.Model(&model.Node{}).Select("id", "level").
+		Where("id = ? OR parent_id = ?", nodeID, nodeID).
+		Scan(&siblings).Error; err != nil {
+		return nil, err
+	}
+
+	idSet := make(map[string]struct{})
+	for _, sib := range siblings {
+		ids, err := s.eligibleUserIDs(sib.ID, sib.Level)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			idSet[id] = struct{}{}
+		}
+	}
+	userIDs := make([]string, 0, len(idSet))
+	for id := range idSet {
+		userIDs = append(userIDs, id)
+	}
+	return userIDs, nil
 }
 
 // eligibleUserIDs returns the IDs of enabled users eligible for a single node by

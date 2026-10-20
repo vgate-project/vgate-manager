@@ -94,3 +94,17 @@ type UserTraffic struct {
 	Up     int64  `json:"up"`
 	Down   int64  `json:"down"`
 }
+
+// UserUsage is a per-user accounting snapshot served by GET /server/usage so
+// a node can enforce the traffic cap locally: QuotaBytes is the effective cap
+// (base plan + traffic-package/redemption bonuses; -1 = unlimited) and
+// UsedBytes is the manager-side used total (up_total + down_total) at
+// snapshot time. The node adds its own un-reported bytes on top and cuts the
+// user when the effective remaining hits zero. The /users quota filter stays
+// authoritative; this only shrinks the window between crossing the cap and
+// disconnection.
+type UserUsage struct {
+	Email      string `json:"email"`
+	QuotaBytes int64  `json:"quota_bytes"` // -1 = unlimited
+	UsedBytes  int64  `json:"used_bytes"`
+}

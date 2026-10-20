@@ -41,6 +41,18 @@ func (h *ServerHandler) GetUsers(c *gin.Context) {
 	writeETaggedJSON(c, users)
 }
 
+// GetUsage serves GET /api/v1/server/usage. No ETag: the used totals change
+// with every traffic report, so conditional requests would never hit.
+func (h *ServerHandler) GetUsage(c *gin.Context) {
+	node := c.MustGet("node").(*model.Node)
+	usage, err := h.svc.FetchUsage(node.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, usage)
+}
+
 // PostTraffic serves POST /api/v1/server/traffic.
 func (h *ServerHandler) PostTraffic(c *gin.Context) {
 	node := c.MustGet("node").(*model.Node)

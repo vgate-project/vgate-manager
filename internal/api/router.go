@@ -55,6 +55,7 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 	{
 		serverGroup.GET("/config", serverHandler.GetConfig)
 		serverGroup.GET("/users", serverHandler.GetUsers)
+		serverGroup.GET("/usage", serverHandler.GetUsage)
 		serverGroup.POST("/traffic", serverHandler.PostTraffic)
 	}
 
