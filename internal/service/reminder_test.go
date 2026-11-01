@@ -87,21 +87,32 @@ func mustCreateUser(t *testing.T, db *gorm.DB, u *model.User) {
 // --- daysUntilReset ---
 
 func TestDaysUntilReset(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
 	// resetDay in the future this month.
-	if got := daysUntilReset(28, time.Date(2026, 7, 23, 15, 0, 0, 0, time.Local)); got != 5 {
+	if got := daysUntilReset(28, time.Date(2026, 7, 23, 15, 0, 0, 0, cst), cst); got != 5 {
 		t.Errorf("daysUntilReset(28, Jul23) = %d, want 5", got)
 	}
 	// resetDay already passed → next month.
-	if got := daysUntilReset(15, time.Date(2026, 7, 23, 15, 0, 0, 0, time.Local)); got != 23 {
+	if got := daysUntilReset(15, time.Date(2026, 7, 23, 15, 0, 0, 0, cst), cst); got != 23 {
 		t.Errorf("daysUntilReset(15, Jul23) = %d, want 23", got)
 	}
 	// resetDay = 1, late in month → next month.
-	if got := daysUntilReset(1, time.Date(2026, 7, 23, 15, 0, 0, 0, time.Local)); got != 9 {
+	if got := daysUntilReset(1, time.Date(2026, 7, 23, 15, 0, 0, 0, cst), cst); got != 9 {
 		t.Errorf("daysUntilReset(1, Jul23) = %d, want 9", got)
 	}
 	// resetDay tomorrow → 1 day.
-	if got := daysUntilReset(24, time.Date(2026, 7, 23, 15, 0, 0, 0, time.Local)); got != 1 {
+	if got := daysUntilReset(24, time.Date(2026, 7, 23, 15, 0, 0, 0, cst), cst); got != 1 {
 		t.Errorf("daysUntilReset(24, Jul23) = %d, want 1", got)
+	}
+	// The same instant lands on a different calendar day per timezone: Oct 31
+	// 20:00 UTC is already Nov 1 in CST, so day-1 reminders disagree by a
+	// full month depending on the zone used.
+	now := time.Date(2026, 10, 31, 20, 0, 0, 0, time.UTC)
+	if got := daysUntilReset(1, now, time.UTC); got != 1 {
+		t.Errorf("daysUntilReset(1, Oct31 20:00 UTC, UTC) = %d, want 1", got)
+	}
+	if got := daysUntilReset(1, now, cst); got != 30 {
+		t.Errorf("daysUntilReset(1, Oct31 20:00 UTC, CST) = %d, want 30", got)
 	}
 }
 

@@ -186,17 +186,19 @@ func run(cmd *cobra.Command) {
 		}
 	}()
 
-	// Daily quota reset: users opted into the global monthly reset get their
-	// usage counters zeroed on the configured reset day (system_config
-	// quota.reset_day), renewing their quota window. Runs once at startup, then
-	// every 24h; the day only matches once per month, so it can't double-reset.
+	// Monthly quota reset: users opted into the global reset get their usage
+	// counters zeroed at 00:00 on the configured reset day (system_config
+	// quota.reset_day) in quota.reset_timezone. The hourly poll compares now
+	// against a persisted high-water mark (quota.last_reset_at), so the fire
+	// time is independent of process start, restarts never double-reset, and
+	// downtime at the scheduled moment is caught up on the next poll.
 	userSvc := service.NewUserService(db, sysCfg)
 	go func() {
-		runQuotaReset(userSvc, sysCfg)
-		ticker := time.NewTicker(24 * time.Hour)
+		runQuotaResetPoll(userSvc)
+		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for range ticker.C {
-			runQuotaReset(userSvc, sysCfg)
+			runQuotaResetPoll(userSvc)
 		}
 	}()
 
@@ -220,33 +222,15 @@ func applyLogger(lc config.LogConfig) {
 	}
 }
 
-// runQuotaReset resets monthly usage for users opted into the global reset, but
-// only on the configured reset day (system_config quota.reset_day). It reads
-// the day fresh each tick so an admin change applies on the next run.
-func runQuotaReset(svc *service.UserService, sysCfg *service.SystemConfigService) {
-	dayStr, err := sysCfg.Get(service.CfgKeyQuotaResetDay)
-	if err != nil {
-		// Not configured yet; skip until an admin sets it.
-		return
-	}
-	day, err := strconv.Atoi(dayStr)
-	if err != nil || day < 1 || day > 28 {
-		log.Warnf("invalid %s=%q, skip quota reset", service.CfgKeyQuotaResetDay, dayStr)
-		return
-	}
-	if time.Now().Day() != day {
-		return
-	}
-	n, err := svc.ResetDueQuotas()
-	if err != nil {
+// runQuotaResetPoll runs one hourly check of the monthly quota reset. All the
+// scheduling logic (reset day, timezone, idempotency watermark, catch-up)
+// lives in UserService.ResetMonthlyQuotasIfDue; this only reports errors so a
+// transient failure is retried by the next tick.
+func runQuotaResetPoll(svc *service.UserService) {
+	if _, _, err := svc.ResetMonthlyQuotasIfDue(time.Now()); err != nil {
 		log.Errorf("quota reset: %v", err)
-	} else if n > 0 {
-		log.Infof("reset monthly quota for %d users (day %d)", n, day)
 	}
 }
-
-// migrateQuotaResetDay, migrateUserCredential and migrateCurrentProductID
-// live in cmd/migrate.go.
 
 func initDB(cfg *config.Config) (*gorm.DB, error) {
 	var dialector gorm.Dialector

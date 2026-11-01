@@ -39,39 +39,36 @@ func (h *SystemHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.svc.SetAll(body); writeErr(c, err) {
-		return
-	}
-	// Apply log config changes immediately (no restart) for the hot-reload keys.
+	// Validate everything BEFORE persisting: a rejected edit must not be
+	// stored (SetAll writes through to the database immediately).
 	if lvl, ok := body[service.CfgKeyLogLevel]; ok {
-		level, err := log.ParseLevel(lvl)
-		if err != nil {
+		if _, err := log.ParseLevel(lvl); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid log.level: " + err.Error()})
 			return
 		}
-		log.SetLevel(level)
 	}
 	if fmt, ok := body[service.CfgKeyLogFormat]; ok {
 		switch fmt {
-		case "json":
-			log.SetFormatter(&log.JSONFormatter{})
-		case "text", "":
-			log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
+		case "json", "text", "":
 		default:
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid log.format: must be text or json"})
 			return
 		}
 	}
-	// Hot-apply server read/write timeouts to the live listener. http.Server
-	// reads these per connection, so changing them affects new connections with
-	// no restart. (server.port is file-based and requires a restart.)
+	// Server read/write timeouts are parsed here and hot-applied to the live
+	// listener after the persist below. (http.Server reads these per
+	// connection, so changing them affects new connections with no restart;
+	// server.port is file-based and requires a restart.)
+	var readTimeout, writeTimeout time.Duration
+	applyReadTimeout, applyWriteTimeout := false, false
 	if v, ok := body[service.CfgKeyServerReadTimeoutSecs]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + service.CfgKeyServerReadTimeoutSecs + ": " + err.Error()})
 			return
 		}
-		h.srv.ReadTimeout = time.Duration(n) * time.Second
+		readTimeout = time.Duration(n) * time.Second
+		applyReadTimeout = true
 	}
 	if v, ok := body[service.CfgKeyServerWriteTimeoutSecs]; ok {
 		n, err := strconv.Atoi(v)
@@ -79,7 +76,8 @@ func (h *SystemHandler) Update(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + service.CfgKeyServerWriteTimeoutSecs + ": " + err.Error()})
 			return
 		}
-		h.srv.WriteTimeout = time.Duration(n) * time.Second
+		writeTimeout = time.Duration(n) * time.Second
+		applyWriteTimeout = true
 	}
 	// Validate subscription base URLs: must be a JSON array of absolute
 	// http/https origins. Invalid edits are rejected immediately so the admin
@@ -137,6 +135,49 @@ func (h *SystemHandler) Update(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + service.CfgKeyReminderCooldown + ": must be an integer >= 1"})
 			return
 		}
+	}
+	// Validate the monthly quota-reset keys: a bad value would otherwise be
+	// read once an hour and only produce a warning in the logs.
+	if v, ok := body[service.CfgKeyQuotaResetDay]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 28 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + service.CfgKeyQuotaResetDay + ": must be an integer 1-28"})
+			return
+		}
+	}
+	if v, ok := body[service.CfgKeyQuotaResetTimezone]; ok {
+		if _, err := time.LoadLocation(v); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + service.CfgKeyQuotaResetTimezone + ": must be an IANA timezone name, e.g. Asia/Shanghai"})
+			return
+		}
+	}
+	if _, ok := body[service.CfgKeyQuotaLastResetAt]; ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": service.CfgKeyQuotaLastResetAt + " is managed by the system and cannot be edited"})
+		return
+	}
+
+	if err := h.svc.SetAll(body); writeErr(c, err) {
+		return
+	}
+	// Hot-apply the keys that take effect without a restart (already
+	// validated above, so the parses here cannot fail).
+	if lvl, ok := body[service.CfgKeyLogLevel]; ok {
+		level, _ := log.ParseLevel(lvl)
+		log.SetLevel(level)
+	}
+	if fmt, ok := body[service.CfgKeyLogFormat]; ok {
+		switch fmt {
+		case "json":
+			log.SetFormatter(&log.JSONFormatter{})
+		case "text", "":
+			log.SetFormatter(&log.TextFormatter{FullTimestamp: true})
+		}
+	}
+	if applyReadTimeout {
+		h.srv.ReadTimeout = readTimeout
+	}
+	if applyWriteTimeout {
+		h.srv.WriteTimeout = writeTimeout
 	}
 	c.JSON(http.StatusOK, body)
 }

@@ -32,6 +32,17 @@ const (
 	// (1-28). It applies to every user whose quota_reset_enabled flag is true;
 	// the per-user reset day was removed in favor of this single global value.
 	CfgKeyQuotaResetDay = "quota.reset_day"
+	// CfgKeyQuotaResetTimezone is the IANA timezone name (e.g.
+	// "Asia/Shanghai") in which the monthly reset moment — reset_day at
+	// 00:00 — is evaluated. Invalid values fall back to UTC on read.
+	CfgKeyQuotaResetTimezone = "quota.reset_timezone"
+	// CfgKeyQuotaLastResetAt is an internal high-water mark: the scheduled
+	// moment of the most recent monthly reset that actually ran (RFC3339).
+	// It makes the reset idempotent across restarts and lets a process that
+	// was down at the scheduled moment catch up on the next poll. Deliberately
+	// not in defaultConfigRows: the key should not exist until the first
+	// reset, and it is rejected from the admin config API.
+	CfgKeyQuotaLastResetAt = "quota.last_reset_at"
 
 	// CfgKeyPasswordMinLength is the minimum accepted password length enforced
 	// on password set/change (admin + user). 0/empty falls back to the default.
@@ -647,6 +658,7 @@ func (s *SystemConfigService) defaultConfigRows() map[string]string {
 		CfgKeyServerReadTimeoutSecs:        strconv.Itoa(d.Server.ReadTimeoutSecs),
 		CfgKeyServerWriteTimeoutSecs:       strconv.Itoa(d.Server.WriteTimeoutSecs),
 		CfgKeyQuotaResetDay:                "1",
+		CfgKeyQuotaResetTimezone:           defaultQuotaResetTimezone,
 		CfgKeyPasswordMinLength:            "8",
 		CfgKeyPasswordRequireComplexity:    "false",
 		CfgKeyRegisterEnabled:              "false",

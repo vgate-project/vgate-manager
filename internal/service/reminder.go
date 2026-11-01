@@ -2,7 +2,6 @@ package service
 
 import (
 	"fmt"
-	"strconv"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -58,12 +57,8 @@ func (s *ReminderService) CheckAndSend(now time.Time) {
 	if !cfg.Enabled {
 		return
 	}
-	resetDay := 1
-	if v, err := s.sysCfg.Get(CfgKeyQuotaResetDay); err == nil {
-		if n, e := strconv.Atoi(v); e == nil && n >= 1 && n <= 28 {
-			resetDay = n
-		}
-	}
+	resetDay := quotaResetDay(s.sysCfg)
+	resetLoc := quotaResetLocation(s.sysCfg)
 
 	var users []model.User
 	if err := s.db.Where("quota_bytes > ?", 0).Find(&users).Error; err != nil {
@@ -87,7 +82,7 @@ func (s *ReminderService) CheckAndSend(now time.Time) {
 
 		daysLeft := -1
 		if u.QuotaResetEnabled {
-			daysLeft = daysUntilReset(resetDay, now)
+			daysLeft = daysUntilReset(resetDay, now, resetLoc)
 		}
 		daysTrig := u.QuotaResetEnabled && cfg.DaysThreshold >= 0 &&
 			daysLeft >= 0 && daysLeft <= cfg.DaysThreshold
@@ -146,16 +141,18 @@ func (s *ReminderService) CheckAndSend(now time.Time) {
 }
 
 // daysUntilReset returns the whole number of calendar days from now until the
-// next occurrence of the monthly reset day (1-28, in local time). Callers pass
+// next occurrence of the monthly reset day (1-28), evaluated in loc — the
+// same timezone the reset itself uses (quota.reset_timezone), so reminders
+// and resets always agree on which day the window flips. Callers pass
 // time.Now().
-func daysUntilReset(resetDay int, now time.Time) int {
-	now = now.Local()
-	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+func daysUntilReset(resetDay int, now time.Time, loc *time.Location) int {
+	now = now.In(loc)
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	var next time.Time
 	if now.Day() < resetDay {
-		next = time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, now.Location())
+		next = time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, loc)
 	} else {
-		next = time.Date(now.Year(), now.Month()+1, resetDay, 0, 0, 0, 0, now.Location())
+		next = time.Date(now.Year(), now.Month()+1, resetDay, 0, 0, 0, 0, loc)
 	}
 	return int(next.Sub(startOfDay).Hours() / 24)
 }
