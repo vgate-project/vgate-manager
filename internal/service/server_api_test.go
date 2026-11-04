@@ -327,3 +327,53 @@ func TestFetchConfigCombinesShortIDs(t *testing.T) {
 		t.Errorf("delivered short_ids = %v, want %v", cfg.Stream.RealityConfig.ShortIds, want)
 	}
 }
+
+// TestFetchConfigDeliversIdleTimeout verifies the per-node idle-connection
+// timeout reaches the wire config, and that a virtual child inherits its
+// parent's value (FetchConfig resolves the parent).
+func TestFetchConfigDeliversIdleTimeout(t *testing.T) {
+	db := pkgTestDB(t)
+	parent := model.Node{ID: "n1", Name: "real", Token: "tok-n1", Address: "p:443", Port: 443,
+		Network: "tcp", Security: "reality", IdleConnTimeoutSeconds: 300, Enabled: true}
+	if err := db.Create(&parent).Error; err != nil {
+		t.Fatal(err)
+	}
+	childParent := parent.ID
+	child := model.Node{ID: "c1", Name: "virt", Token: "tok-c1", Address: "1.1.1.1",
+		Network: "tcp", Security: "reality", ParentID: &childParent, Enabled: true}
+	if err := db.Create(&child).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewServerService(db)
+	cfg, err := svc.FetchConfig(&parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdleConnTimeoutSeconds != 300 {
+		t.Errorf("real node IdleConnTimeoutSeconds = %d, want 300", cfg.IdleConnTimeoutSeconds)
+	}
+	childCfg, err := svc.FetchConfig(&child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childCfg.IdleConnTimeoutSeconds != 300 {
+		t.Errorf("virtual child IdleConnTimeoutSeconds = %d, want 300 (inherited from parent)", childCfg.IdleConnTimeoutSeconds)
+	}
+}
+
+// TestValidateNodeIdleTimeoutBounds verifies the stored range for the idle
+// sweep threshold: disabled (0) and a day are fine, negative or beyond a day
+// are rejected.
+func TestValidateNodeIdleTimeoutBounds(t *testing.T) {
+	for _, sec := range []int{0, 300, 86400} {
+		if err := validateNode(&model.Node{Name: "n", Address: "a:1", Port: 443, Network: "tcp", Security: "reality", IdleConnTimeoutSeconds: sec}); err != nil {
+			t.Errorf("IdleConnTimeoutSeconds=%d rejected: %v", sec, err)
+		}
+	}
+	for _, sec := range []int{-1, 86401} {
+		if err := validateNode(&model.Node{Name: "n", Address: "a:1", Port: 443, Network: "tcp", Security: "reality", IdleConnTimeoutSeconds: sec}); err == nil {
+			t.Errorf("IdleConnTimeoutSeconds=%d accepted, want rejection", sec)
+		}
+	}
+}

@@ -38,6 +38,10 @@ type NodeRequest struct {
 	// child nodes (they inherit the parent's limit).
 	SpeedLimitUpBps   int64 `json:"speed_limit_up_bps" binding:"gte=0"`
 	SpeedLimitDownBps int64 `json:"speed_limit_down_bps" binding:"gte=0"`
+	// IdleConnTimeoutSeconds closes the node's client connections that have
+	// carried no traffic for this many seconds (0 = disabled). Ignored by
+	// virtual child nodes (they inherit the parent's timeout).
+	IdleConnTimeoutSeconds int `json:"idle_conn_timeout_seconds" binding:"gte=0"`
 	Enabled           *bool `json:"enabled"`
 }
 

@@ -464,5 +464,9 @@ func validateNode(node *model.Node) error {
 	if node.SpeedLimitDownBps < 0 || node.SpeedLimitDownBps > maxSpeedBps {
 		return fmt.Errorf("speed_limit_down_bps must be between 0 and %d bytes/sec (got %d)", maxSpeedBps, node.SpeedLimitDownBps)
 	}
+	const maxIdleTimeout = 86400 // 24h
+	if node.IdleConnTimeoutSeconds < 0 || node.IdleConnTimeoutSeconds > maxIdleTimeout {
+		return fmt.Errorf("idle_conn_timeout_seconds must be between 0 and %d (got %d)", maxIdleTimeout, node.IdleConnTimeoutSeconds)
+	}
 	return nil
 }

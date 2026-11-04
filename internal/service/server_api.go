@@ -485,5 +485,6 @@ func nodeToConfig(node *model.Node) (*wire.Config, error) {
 	}
 	cfg.SpeedLimitUpBps = node.SpeedLimitUpBps
 	cfg.SpeedLimitDownBps = node.SpeedLimitDownBps
+	cfg.IdleConnTimeoutSeconds = node.IdleConnTimeoutSeconds
 	return cfg, nil
 }

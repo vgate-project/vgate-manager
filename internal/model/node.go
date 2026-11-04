@@ -50,8 +50,14 @@ type Node struct {
 	// SpeedLimitUpBps / SpeedLimitDownBps cap this node's aggregate upload /
 	// download throughput in bytes/sec (0 = unlimited). Enforced by the node
 	// itself; virtual child nodes inherit their parent's limit.
-	SpeedLimitUpBps   int64      `gorm:"default:0" json:"speed_limit_up_bps"`
-	SpeedLimitDownBps int64      `gorm:"default:0" json:"speed_limit_down_bps"`
+	SpeedLimitUpBps   int64 `gorm:"default:0" json:"speed_limit_up_bps"`
+	SpeedLimitDownBps int64 `gorm:"default:0" json:"speed_limit_down_bps"`
+	// IdleConnTimeoutSeconds closes the node's client connections that have
+	// carried no traffic for this many seconds (0 = disabled). Enforced by the
+	// node itself; any counted byte — including mux/XUDP keepalives —
+	// refreshes the timer, so only truly dead connections are swept. Virtual
+	// child nodes inherit their parent's timeout.
+	IdleConnTimeoutSeconds int `gorm:"default:0" json:"idle_conn_timeout_seconds"`
 	LastSeenAt        *time.Time `gorm:"index" json:"last_seen_at,omitempty"` // liveness (updated each poll)
 	Online            bool       `gorm:"-" json:"online"`                     // server-computed: LastSeenAt within NodeOnlineWindow
 	Enabled           bool       `gorm:"default:true" json:"enabled"`

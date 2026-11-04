@@ -107,6 +107,7 @@ func applyNodeRequest(req *dto.NodeRequest, node *model.Node) {
 	node.RealitySID = req.RealitySID
 	node.SpeedLimitUpBps = req.SpeedLimitUpBps
 	node.SpeedLimitDownBps = req.SpeedLimitDownBps
+	node.IdleConnTimeoutSeconds = req.IdleConnTimeoutSeconds
 	// Default to 1 when unset/0 so stored value is always a valid multiplier.
 	// Applies to real nodes and virtual children alike — virtual children use
 	// their own stored multiplier and no longer inherit their parent's.
