@@ -29,6 +29,11 @@ func (h *SystemHandler) Get(c *gin.Context) {
 	if writeErr(c, err) {
 		return
 	}
+	// Internal keys are managed by the system (the quota-reset watermark is
+	// written only by the hourly reset loop). They must not leak to the admin
+	// UI, which echoes the whole map back on save — Update rejects bodies
+	// carrying them, so exposing one here would break every config save.
+	delete(cfg, service.CfgKeyQuotaLastResetAt)
 	c.JSON(http.StatusOK, cfg)
 }
 
