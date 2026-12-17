@@ -140,11 +140,22 @@ Two kinds of settings exist:
 viper reads environment variables with `.` → `_` (uppercase), e.g.
 `SERVER_PORT=9000`, `DB_DIALECT=postgres`, `JWT_SECRET=...`.
 
+## Dashboard requests
+
+| Client | Sign-in settings | Signed-in data |
+| --- | --- | --- |
+| [Admin console](https://vgate-project.github.io/components/admin-console) | `GET /api/v1/admin/config` | `GET /api/v1/admin/stats/overview` for metrics and `GET /api/v1/admin/reference` for node lists |
+| [User portal](https://vgate-project.github.io/components/user-portal) | `GET /api/v1/user/config` | `GET /api/v1/user/dashboard` for profile, hourly usage, nodes, recent orders and notification state |
+
+The admin overview accepts `node_id` to scope traffic to one entry point.
+The other summary cards remain global. The user portal refreshes its shared
+dashboard every 45 seconds while the signed-in layout is mounted.
+
 ## API overview
 
-All endpoints are prefixed with `/api/v1`. Auth uses JWT. **Admin** login (`POST /admin/login`) returns an access token
+Use `/api/v1` for the routes below except the root health probe, `GET /health`. **Admin** login (`POST /admin/login`) returns an access token
 plus a refresh token, and `POST /admin/refresh` rotates the session; **user** login (`POST /user/login`) returns only an
-access token — users do not receive refresh tokens, so a `401` means re-login. Admin endpoints require
+access token — users do not receive refresh tokens, so a `401` means re-login. Protected admin endpoints require
 `Authorization: Bearer <token>`. Node endpoints use a separate node token (`node_auth` middleware).
 
 **Public / user**
@@ -153,7 +164,7 @@ access token — users do not receive refresh tokens, so a `401` means re-login.
 - `POST /user/register`
 - `POST /user/verify-email`
 - `GET  /user/config`, `GET /user/dashboard` — runtime config bundle / dashboard summary
-- `GET  /sub/:sub_token` — subscription info (node side)
+- `GET  /sub/:sub_token` — client subscription authenticated by the URL token
 - `POST /user/resend-verification` — resend the email-verification message (captcha-gated)
 - `GET  /user/profile`, `PUT /user/profile`, `GET /user/subscribe`, `GET /user/subscribe-url`
 - `GET  /user/plans`, `GET /user/nodes`
@@ -165,7 +176,7 @@ access token — users do not receive refresh tokens, so a `401` means re-login.
 - `GET  /user/payment-methods` — enabled payment channels for the current user
 - `GET  /user/balance`, `POST /user/change-plan`, `GET /user/change-plan/preview`
   — wallet balance, prorated plan change, and proration preview
-- `GET  /user/traffic`, `GET /user/traffic/hourly`
+- `GET /user/traffic`, `GET /user/traffic/hourly`, `GET /user/traffic/stats`
 - `POST /user/change-password`
 - `GET/POST/DELETE /user/invites`, `GET /user/invites/status`
 - `GET  /user/announcements`
@@ -186,7 +197,7 @@ access token — users do not receive refresh tokens, so a `401` means re-login.
 
 **Node (data plane)**
 
-- `GET  /server/config`, `GET /server/users`, `POST /server/traffic`
+- `GET  /server/config`, `GET /server/users`, `GET /server/usage`, `POST /server/traffic`
 
 **Admin (requires `Authorization: Bearer <token>`)**
 
@@ -199,7 +210,7 @@ access token — users do not receive refresh tokens, so a `401` means re-login.
   `POST /admin/users/:id/regenerate-credential`,
   `PUT /admin/users/:id/password`, `GET /admin/users/:id/nodes`,
   `PUT /admin/users/:id/nodes`, `POST /admin/change-password`
-- `GET /admin/traffic`, `GET /admin/stats/overview`
+- `GET /admin/traffic`, `GET /admin/traffic/stats`, `GET /admin/traffic/aggregate`, `GET /admin/traffic/export`, `GET /admin/stats/overview`
 - Zombie users (super-admin only): `POST /admin/users/zombies/preview`, `POST /admin/users/zombies/cleanup`
 - `GET /admin/system-config`, `PUT /admin/system-config` (super-admin only)
 - `POST /admin/utils/generate-x25519`
