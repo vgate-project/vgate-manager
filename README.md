@@ -199,6 +199,18 @@ access token — users do not receive refresh tokens, so a `401` means re-login.
 
 - `GET  /server/config`, `GET /server/users`, `GET /server/usage`, `POST /server/traffic`
 
+Upgrade the manager before the nodes. Startup migrations add report receipts and
+nullable billed-byte columns. Nodes send an immutable array with a unique
+`X-Report-ID` per batch. Forward this header through any reverse proxy. Replays
+of the same ID on the same node return success without another charge while the
+receipt is retained (30 days). Requests without the header remain supported
+and are charged on every delivery. Pending batches live in node memory only.
+
+Hourly details show the last multiplier and the sum of individual charges.
+Older rows without billed bytes use an estimate from the stored multiplier.
+To exercise concurrent billing, set `VGATE_TEST_POSTGRES` to a test database URL
+with schema creation privileges and run `go test ./internal/service -run TestPostgresConcurrentReports -count=1`.
+
 **Admin (requires `Authorization: Bearer <token>`)**
 
 - `POST /admin/login`, `POST /admin/refresh`

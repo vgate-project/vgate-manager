@@ -23,7 +23,7 @@ func pkgTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(
 		&model.User{}, &model.Node{}, &model.Plan{}, &model.PlanPrice{},
 		&model.TrafficPackage{}, &model.Order{}, &model.TrafficGrant{},
-		&model.UserNodeTraffic{}, &model.TrafficHourlyStat{},
+		&model.UserNodeTraffic{}, &model.TrafficHourlyStat{}, &model.TrafficReport{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

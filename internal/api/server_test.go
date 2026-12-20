@@ -28,7 +28,7 @@ func setupTestDB(t *testing.T) *gorm.DB {
 	}
 	if err := db.AutoMigrate(
 		&model.Admin{}, &model.Node{}, &model.User{},
-		&model.UserNode{}, &model.UserNodeTraffic{}, &model.TrafficHourlyStat{},
+		&model.UserNode{}, &model.UserNodeTraffic{}, &model.TrafficHourlyStat{}, &model.TrafficReport{},
 		&model.RefreshToken{}, &model.SystemConfig{},
 		&model.InviteCode{}, &model.EmailVerification{}, &model.Announcement{},
 		&model.TrafficPackage{}, &model.Order{}, &model.TrafficGrant{},
@@ -238,16 +238,19 @@ func TestServerTraffic(t *testing.T) {
 	// Report a delta.
 	deltas := []wire.UserTraffic{{Email: testEmail, Up: 1024, Down: 2048}}
 	body, _ := json.Marshal(deltas)
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/server/traffic?node_id="+testNodeID+"&token="+testToken, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost,
+			"/api/v1/server/traffic?node_id="+testNodeID+"&token="+testToken, bytes.NewReader(body))
+		req.Header.Set("X-Report-ID", "retry")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+
 	}
-
 	// Verify cumulative totals aggregated.
 	var u model.User
 	if err := db.Where("email = ?", testEmail).First(&u).Error; err != nil {
@@ -267,10 +270,10 @@ func TestServerTraffic(t *testing.T) {
 	// Unknown email is skipped (no ghost user, no error).
 	deltas = []wire.UserTraffic{{Email: "ghost@example.com", Up: 10, Down: 10}}
 	body, _ = json.Marshal(deltas)
-	req = httptest.NewRequest(http.MethodPost,
+	req := httptest.NewRequest(http.MethodPost,
 		"/api/v1/server/traffic?node_id="+testNodeID+"&token="+testToken, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	w = httptest.NewRecorder()
+	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Errorf("unknown-email traffic: expected 200, got %d", w.Code)

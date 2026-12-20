@@ -61,7 +61,12 @@ func (h *ServerHandler) PostTraffic(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := h.svc.ReportTraffic(node.ID, deltas); err != nil {
+	id := c.GetHeader("X-Report-ID")
+	if len(id) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid report id"})
+		return
+	}
+	if err := h.svc.ReportBatch(node.ID, id, deltas); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strconv"
 	"time"
@@ -25,8 +24,7 @@ func NewTrafficService(db *gorm.DB) *TrafficService {
 
 // TrafficRecord is one per-user-per-node-per-hour traffic detail row as shown
 // on the admin traffic page: the raw (un-multiplied) bytes reported that hour,
-// the multiplier in effect when they were written, and the billed bytes
-// (raw × multiplier) that were charged against the user's quota.
+// the last reported multiplier and the sum of per-report charges.
 type TrafficRecord struct {
 	Hour       time.Time `json:"hour"` // UTC hour bucket
 	UserID     string    `json:"user_id"`
@@ -52,19 +50,12 @@ type UserTrafficRecord struct {
 	DownBilled int64     `json:"down_billed"`
 }
 
-// billed rounds raw × multiplier the same way ReportTraffic rounds the bytes
-// it charges, so the detail views' billed columns match the deduction math.
-func billed(raw int64, mult float64) int64 {
-	return int64(math.Round(float64(raw) * mult))
-}
+// Only legacy rows need an estimate from their last known multiplier.
+const billedUp = "COALESCE(traffic_hourly_stats.up_billed, CAST(ROUND(traffic_hourly_stats.up_total * traffic_hourly_stats.multiplier) AS BIGINT))"
+const billedDown = "COALESCE(traffic_hourly_stats.down_billed, CAST(ROUND(traffic_hourly_stats.down_total * traffic_hourly_stats.multiplier) AS BIGINT))"
+const billedFields = ", " + billedUp + " AS up_billed, " + billedDown + " AS down_billed"
 
-// List returns per-user-per-node hourly traffic detail rows from
-// traffic_hourly_stats — the actual hourly deltas, not lifetime aggregates —
-// optionally filtered by user_id, node_id and an hour range [from, to)
-// (bounds truncated to the hour; from inclusive, to exclusive). Legacy
-// unattributed rows (node_id = '') carry no entry point to display and are
-// skipped; they age out of the retention window.
-func (s *TrafficService) List(userID, nodeID string, from, to *time.Time, page, pageSize int) ([]TrafficRecord, int64, error) {
+func (s *TrafficService) detailQuery(userID, nodeID string, from, to *time.Time) *gorm.DB {
 	q := s.db.Table("traffic_hourly_stats").
 		Joins("JOIN users ON users.id = traffic_hourly_stats.user_id").
 		Where("traffic_hourly_stats.node_id <> ''")
@@ -80,29 +71,36 @@ func (s *TrafficService) List(userID, nodeID string, from, to *time.Time, page, 
 	if to != nil {
 		q = q.Where("traffic_hourly_stats.hour < ?", to.UTC().Truncate(time.Hour))
 	}
+	return q.Select("traffic_hourly_stats.hour, traffic_hourly_stats.user_id, users.email, traffic_hourly_stats.node_id, traffic_hourly_stats.up_total, traffic_hourly_stats.down_total, traffic_hourly_stats.multiplier" + billedFields).
+		Order("traffic_hourly_stats.hour DESC, users.email ASC, traffic_hourly_stats.node_id ASC")
+}
+
+// List returns per-user-per-node hourly traffic detail rows from
+// traffic_hourly_stats — the actual hourly deltas, not lifetime aggregates —
+// optionally filtered by user_id, node_id and an hour range [from, to)
+// (bounds truncated to the hour; from inclusive, to exclusive). Legacy
+// unattributed rows (empty node_id) carry no entry point to display and are
+// skipped; they age out of the retention window.
+func (s *TrafficService) List(userID, nodeID string, from, to *time.Time, page, pageSize int) ([]TrafficRecord, int64, error) {
+	q := s.detailQuery(userID, nodeID, from, to)
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	var rows []TrafficRecord
-	err := q.Select("traffic_hourly_stats.hour, traffic_hourly_stats.user_id, users.email, traffic_hourly_stats.node_id, traffic_hourly_stats.up_total, traffic_hourly_stats.down_total, traffic_hourly_stats.multiplier").
-		Order("traffic_hourly_stats.hour DESC, users.email ASC").
-		Limit(pageSize).Offset((page - 1) * pageSize).
+	err := q.Limit(pageSize).Offset((page - 1) * pageSize).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, 0, err
 	}
-	for i := range rows {
-		rows[i].UpBilled = billed(rows[i].UpTotal, rows[i].Multiplier)
-		rows[i].DownBilled = billed(rows[i].DownTotal, rows[i].Multiplier)
-	}
+
 	return rows, total, nil
 }
 
 // ListForUser returns the caller's hourly traffic detail rows, enriched with
 // each node's display name, newest hour first, optionally filtered by node
 // and an hour range [from, to) (bounds truncated to the hour; from inclusive,
-// to exclusive). Legacy unattributed rows (node_id = '') have no node to name
+// to exclusive). Legacy unattributed rows (empty node_id) have no node to name
 // and are skipped.
 func (s *TrafficService) ListForUser(userID, nodeID string, from, to *time.Time, page, pageSize int) ([]UserTrafficRecord, int64, error) {
 	q := s.db.Table("traffic_hourly_stats").
@@ -122,17 +120,14 @@ func (s *TrafficService) ListForUser(userID, nodeID string, from, to *time.Time,
 		return nil, 0, err
 	}
 	var rows []UserTrafficRecord
-	err := q.Select("traffic_hourly_stats.hour, traffic_hourly_stats.node_id, nodes.name as node_name, traffic_hourly_stats.up_total, traffic_hourly_stats.down_total, traffic_hourly_stats.multiplier").
+	err := q.Select("traffic_hourly_stats.hour, traffic_hourly_stats.node_id, nodes.name as node_name, traffic_hourly_stats.up_total, traffic_hourly_stats.down_total, traffic_hourly_stats.multiplier" + billedFields).
 		Order("traffic_hourly_stats.hour DESC").
 		Limit(pageSize).Offset((page - 1) * pageSize).
 		Scan(&rows).Error
 	if err != nil {
 		return nil, 0, err
 	}
-	for i := range rows {
-		rows[i].UpBilled = billed(rows[i].UpTotal, rows[i].Multiplier)
-		rows[i].DownBilled = billed(rows[i].DownTotal, rows[i].Multiplier)
-	}
+
 	return rows, total, nil
 }
 
@@ -194,9 +189,7 @@ const (
 	trafficExportRowCap = 100_000
 )
 
-// TrafficTotals is the raw and billed usage over a stats range. Billed bytes
-// are raw × the per-row multiplier captured at write time, rounded the same
-// way ReportTraffic rounds the bytes it charges.
+// TrafficTotals is the raw and billed usage over a stats range.
 type TrafficTotals struct {
 	Up         int64 `json:"up"`
 	Down       int64 `json:"down"`
@@ -225,12 +218,12 @@ type NodeUsage struct {
 // totals for the summary cards, a zero-filled series for the trend chart and
 // a per-node breakdown for the distribution panel.
 type TrafficStats struct {
-	From   time.Time     `json:"from"`            // inclusive, UTC hour bucket
-	To     time.Time     `json:"to"`              // exclusive, UTC hour bucket
-	Bucket string        `json:"bucket"`          // "hour" or "day"
-	Totals TrafficTotals `json:"totals"`          // over the whole range
-	Series []BucketStat  `json:"series"`          // oldest first, gaps zero-filled
-	ByNode []NodeUsage   `json:"by_node"`         // sorted by total usage desc
+	From   time.Time     `json:"from"`    // inclusive, UTC hour bucket
+	To     time.Time     `json:"to"`      // exclusive, UTC hour bucket
+	Bucket string        `json:"bucket"`  // "hour" or "day"
+	Totals TrafficTotals `json:"totals"`  // over the whole range
+	Series []BucketStat  `json:"series"`  // oldest first, gaps zero-filled
+	ByNode []NodeUsage   `json:"by_node"` // sorted by total usage desc
 }
 
 // Stats aggregates traffic_hourly_stats over [from, to) for the summary
@@ -238,7 +231,7 @@ type TrafficStats struct {
 // (admin view); nodeID empty means all entry points. An empty/missing range
 // defaults to the last 24 hourly buckets including the current one; the range
 // is clamped to the current hour and to trafficStatsMaxSpan. Legacy
-// unattributed rows (node_id = '') are skipped, matching the detail lists.
+// unattributed rows (empty node_id) are skipped, matching the detail lists.
 func (s *TrafficService) Stats(userID, nodeID string, from, to *time.Time) (*TrafficStats, error) {
 	hourNow := time.Now().UTC().Truncate(time.Hour)
 	start := hourNow.Add(-23 * time.Hour)
@@ -292,23 +285,23 @@ func (s *TrafficService) Stats(userID, nodeID string, from, to *time.Time) (*Tra
 	}
 
 	var totals struct {
-		Up          int64
-		Down        int64
-		UpBilled    float64
-		DownBilled  float64
+		Up         int64
+		Down       int64
+		UpBilled   int64
+		DownBilled int64
 	}
 	if err := base().
-		Select("COALESCE(SUM(traffic_hourly_stats.up_total), 0) AS up, COALESCE(SUM(traffic_hourly_stats.down_total), 0) AS down, "+
-			"COALESCE(SUM(traffic_hourly_stats.up_total * traffic_hourly_stats.multiplier), 0) AS up_billed, "+
-			"COALESCE(SUM(traffic_hourly_stats.down_total * traffic_hourly_stats.multiplier), 0) AS down_billed").
+		Select("COALESCE(SUM(traffic_hourly_stats.up_total), 0) AS up, COALESCE(SUM(traffic_hourly_stats.down_total), 0) AS down, " +
+			"COALESCE(SUM(" + billedUp + "), 0) AS up_billed, " +
+			"COALESCE(SUM(" + billedDown + "), 0) AS down_billed").
 		Scan(&totals).Error; err != nil {
 		return nil, err
 	}
 	stats.Totals = TrafficTotals{
 		Up:         totals.Up,
 		Down:       totals.Down,
-		UpBilled:   int64(math.Round(totals.UpBilled)),
-		DownBilled: int64(math.Round(totals.DownBilled)),
+		UpBilled:   totals.UpBilled,
+		DownBilled: totals.DownBilled,
 	}
 
 	var nodeRows []struct {
@@ -432,24 +425,24 @@ func (s *TrafficService) Aggregate(groupBy, userID, nodeID string, from, to *tim
 		NodeName    string
 		Up          int64
 		Down        int64
-		UpBilled    float64
-		DownBilled  float64
+		UpBilled    int64
+		DownBilled  int64
 		ActiveHours int64
 	}
 	if groupBy == "user" {
 		q = q.Joins("JOIN users ON users.id = traffic_hourly_stats.user_id").
-			Select("traffic_hourly_stats.user_id, users.email, "+
-				"SUM(traffic_hourly_stats.up_total) AS up, SUM(traffic_hourly_stats.down_total) AS down, "+
-				"SUM(traffic_hourly_stats.up_total * traffic_hourly_stats.multiplier) AS up_billed, "+
-				"SUM(traffic_hourly_stats.down_total * traffic_hourly_stats.multiplier) AS down_billed, "+
+			Select("traffic_hourly_stats.user_id, users.email, " +
+				"SUM(traffic_hourly_stats.up_total) AS up, SUM(traffic_hourly_stats.down_total) AS down, " +
+				"SUM(" + billedUp + ") AS up_billed, " +
+				"SUM(" + billedDown + ") AS down_billed, " +
 				"COUNT(DISTINCT traffic_hourly_stats.hour) AS active_hours").
 			Group("traffic_hourly_stats.user_id, users.email")
 	} else {
 		q = q.Joins("JOIN nodes ON nodes.id = traffic_hourly_stats.node_id").
-			Select("traffic_hourly_stats.node_id, nodes.name AS node_name, "+
-				"SUM(traffic_hourly_stats.up_total) AS up, SUM(traffic_hourly_stats.down_total) AS down, "+
-				"SUM(traffic_hourly_stats.up_total * traffic_hourly_stats.multiplier) AS up_billed, "+
-				"SUM(traffic_hourly_stats.down_total * traffic_hourly_stats.multiplier) AS down_billed, "+
+			Select("traffic_hourly_stats.node_id, nodes.name AS node_name, " +
+				"SUM(traffic_hourly_stats.up_total) AS up, SUM(traffic_hourly_stats.down_total) AS down, " +
+				"SUM(" + billedUp + ") AS up_billed, " +
+				"SUM(" + billedDown + ") AS down_billed, " +
 				"COUNT(DISTINCT traffic_hourly_stats.hour) AS active_hours").
 			Group("traffic_hourly_stats.node_id, nodes.name")
 	}
@@ -464,8 +457,8 @@ func (s *TrafficService) Aggregate(groupBy, userID, nodeID string, from, to *tim
 	for _, r := range scan {
 		row := TrafficAggregateRow{
 			Up: r.Up, Down: r.Down,
-			UpBilled:    int64(math.Round(r.UpBilled)),
-			DownBilled:  int64(math.Round(r.DownBilled)),
+			UpBilled:    r.UpBilled,
+			DownBilled:  r.DownBilled,
 			ActiveHours: r.ActiveHours,
 		}
 		if groupBy == "user" {
@@ -483,10 +476,12 @@ func (s *TrafficService) Aggregate(groupBy, userID, nodeID string, from, to *tim
 // UTF-8 BOM; hour stamps are UTC RFC3339 so the file is timezone-explicit.
 // Output is capped at trafficExportRowCap rows.
 func (s *TrafficService) ExportCSV(w io.Writer, userID, nodeID string, from, to *time.Time) error {
-	rows, _, err := s.List(userID, nodeID, from, to, 1, trafficExportRowCap)
+	q := s.detailQuery(userID, nodeID, from, to).Limit(trafficExportRowCap)
+	rows, err := q.Rows()
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	cw := csv.NewWriter(w)
 	if err := cw.Write([]string{
 		"hour_utc", "user_id", "email", "node_id",
@@ -495,7 +490,19 @@ func (s *TrafficService) ExportCSV(w io.Writer, userID, nodeID string, from, to 
 	}); err != nil {
 		return err
 	}
-	for _, r := range rows {
+	count := 0
+	for rows.Next() {
+		var r TrafficRecord
+		if err := q.ScanRows(rows, &r); err != nil {
+			return err
+		}
+		count++
+		if count%512 == 0 {
+			cw.Flush()
+			if err := cw.Error(); err != nil {
+				return err
+			}
+		}
 		if err := cw.Write([]string{
 			r.Hour.UTC().Format(time.RFC3339),
 			r.UserID, r.Email, r.NodeID,
@@ -507,6 +514,9 @@ func (s *TrafficService) ExportCSV(w io.Writer, userID, nodeID string, from, to 
 		}); err != nil {
 			return err
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
 	}
 	cw.Flush()
 	return cw.Error()

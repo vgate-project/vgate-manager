@@ -28,6 +28,9 @@ const hourlyStatRetention = 30 * 24 * time.Hour
 // snapshots — it only expires stale rows. Idempotent.
 func (s *StatsService) DeleteOldHourlyStats() error {
 	cutoff := time.Now().UTC().Truncate(time.Hour).Add(-hourlyStatRetention)
+	if err := s.db.Where("created_at < ?", cutoff).Delete(&model.TrafficReport{}).Error; err != nil {
+		return err
+	}
 	return s.db.Where("hour < ?", cutoff).Delete(&model.TrafficHourlyStat{}).Error
 }
 
@@ -39,7 +42,7 @@ func (s *StatsService) DeleteOldHourlyStats() error {
 // purchase that zeroes users.up_total can no longer produce a negative hour.
 // A non-empty nodeID narrows the traffic series and 24h totals to a single
 // entry point (a real node or one of its virtual children); every other
-// metric stays global. Legacy rows with node_id = '' (written before the node
+// metric stays global. Legacy rows with node_id = ” (written before the node
 // dimension existed) count toward the unfiltered totals only.
 func (s *StatsService) GetOverview(nodeID string) (*dto.OverviewStats, error) {
 	now := time.Now()

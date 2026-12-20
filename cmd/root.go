@@ -71,7 +71,7 @@ func run(cmd *cobra.Command) {
 		&model.User{},
 		&model.UserNode{},
 		&model.UserNodeTraffic{},
-		&model.TrafficHourlyStat{},
+		&model.TrafficHourlyStat{}, &model.TrafficReport{},
 		&model.RefreshToken{},
 		&model.SystemConfig{},
 		&model.InviteCode{},

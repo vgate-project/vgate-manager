@@ -7,9 +7,10 @@ import "time"
 
 // Config is the node's inbound configuration served by the manager.
 type Config struct {
-	Port   int    `json:"port"`
-	Stream Stream `json:"stream"`
-	VLESS  VLESS  `json:"vless,omitempty"`
+	TrafficMultipliers map[string]float64 `json:"traffic_multipliers,omitempty"`
+	Port               int                `json:"port"`
+	Stream             Stream             `json:"stream"`
+	VLESS              VLESS              `json:"vless,omitempty"`
 	// SpeedLimitUpBps / SpeedLimitDownBps cap the node's aggregate upload /
 	// download throughput in bytes/sec (0 = unlimited). Enforced by the node.
 	SpeedLimitUpBps   int64 `json:"speed_limit_up_bps"`

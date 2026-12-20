@@ -81,7 +81,7 @@ END $$;`).Error
 // series can be attributed per entry point (real node or virtual child).
 // AutoMigrate creates the new shape on fresh databases but cannot re-create
 // the primary key on existing ones, so both dialects are handled explicitly
-// here. Rows written before the node dimension existed keep node_id = '' (the
+// here. Rows written before the node dimension existed keep empty node_id (the
 // "unattributed" bucket): they count toward all-node totals but toward no
 // individual node. Idempotent; every step logs and continues on failure.
 func migrateTrafficHourlyStatNodeID(db *gorm.DB) {
@@ -173,7 +173,7 @@ func migrateTrafficHourlyStatNodeID(db *gorm.DB) {
 			`ALTER TABLE traffic_hourly_stats RENAME TO traffic_hourly_stats_old`,
 			// Column types/order mirror what AutoMigrate builds for the model,
 			// so the next startup's AutoMigrate is a no-op.
-			"CREATE TABLE `traffic_hourly_stats` (`user_id` text,`node_id` text,`hour` datetime,`up_total` integer DEFAULT 0,`down_total` integer DEFAULT 0,`created_at` datetime,PRIMARY KEY (`user_id`,`node_id`,`hour`))",
+			"CREATE TABLE `traffic_hourly_stats` (`user_id` text,`node_id` text,`hour` datetime,`up_total` integer DEFAULT 0,`down_total` integer DEFAULT 0,`created_at` datetime,`multiplier` real DEFAULT 1,`up_billed` integer,`down_billed` integer,PRIMARY KEY (`user_id`,`node_id`,`hour`))",
 			`INSERT INTO traffic_hourly_stats (user_id, node_id, hour, up_total, down_total, created_at)
 			 SELECT user_id, COALESCE(node_id, ''), hour, up_total, down_total, created_at FROM traffic_hourly_stats_old`,
 			`DROP TABLE traffic_hourly_stats_old`,
