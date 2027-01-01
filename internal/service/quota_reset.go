@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	// Embed the timezone database so time.LoadLocation works in any
@@ -10,6 +11,7 @@ import (
 	_ "time/tzdata"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/vgate-project/vgate-manager/internal/model"
 	"gorm.io/gorm"
 )
 
@@ -33,6 +35,19 @@ func quotaResetDay(sysCfg *SystemConfigService) int {
 	return n
 }
 
+var quotaZones sync.Map
+
+func loadQuotaZone(name string) (*time.Location, error) {
+	if loc, ok := quotaZones.Load(name); ok {
+		return loc.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err == nil {
+		quotaZones.Store(name, loc)
+	}
+	return loc, err
+}
+
 // defaultQuotaResetTimezone is the fallback quotaResetLocation uses; it must
 // stay in sync with the quota.reset_timezone entry in defaultConfigRows.
 const defaultQuotaResetTimezone = "Asia/Shanghai"
@@ -43,7 +58,7 @@ const defaultQuotaResetTimezone = "Asia/Shanghai"
 // behave like the seeded one); an unloadable name falls back to that same
 // default with a warning.
 func quotaResetLocation(sysCfg *SystemConfigService) *time.Location {
-	fallback, err := time.LoadLocation(defaultQuotaResetTimezone)
+	fallback, err := loadQuotaZone(defaultQuotaResetTimezone)
 	if err != nil {
 		fallback = time.UTC
 	}
@@ -54,7 +69,7 @@ func quotaResetLocation(sysCfg *SystemConfigService) *time.Location {
 	if err != nil || v == "" {
 		return fallback
 	}
-	loc, err := time.LoadLocation(v)
+	loc, err := loadQuotaZone(v)
 	if err != nil {
 		log.Warnf("invalid %s=%q, falling back to %s", CfgKeyQuotaResetTimezone, v, fallback)
 		return fallback
@@ -74,73 +89,88 @@ func nextResetMoment(after time.Time, day int, loc *time.Location) time.Time {
 	return time.Date(local.Year(), local.Month()+1, day, 0, 0, 0, 0, loc)
 }
 
-// ResetMonthlyQuotasIfDue renews the monthly quota window when now has passed
-// the next scheduled reset moment (reset_day at 00:00 in quota.reset_timezone).
-// Scheduling is anchored to the persisted high-water mark quota.last_reset_at
-// rather than to process start time, so the reset lands on the configured
-// moment regardless of restarts, restarts never double-reset, and a process
-// that was down at the scheduled moment catches up on the next call. Callers
-// poll hourly; only this single-instance loop advances the watermark.
-func (s *UserService) ResetMonthlyQuotasIfDue(now time.Time) (n int64, ran bool, err error) {
-	if s.sysCfg == nil {
-		log.Warn("quota reset: system config unavailable, skipping")
-		return 0, false, nil
-	}
-	day := quotaResetDay(s.sysCfg)
-	loc := quotaResetLocation(s.sysCfg)
+// NextQuotaReset uses the configured civil time, including timezone changes.
+func (s *SystemConfigService) NextQuotaReset(now time.Time) time.Time {
+	return nextResetMoment(now, quotaResetDay(s), quotaResetLocation(s))
+}
+func (s *SystemConfigService) Location() *time.Location { return quotaResetLocation(s) }
 
-	wmStr, getErr := s.sysCfg.Get(CfgKeyQuotaLastResetAt)
-	if getErr != nil && !errors.Is(getErr, gorm.ErrRecordNotFound) {
-		return 0, false, getErr
-	}
-	watermark, parseErr := time.Parse(time.RFC3339, wmStr)
-	if getErr != nil || parseErr != nil {
-		// No usable watermark (first ever run, or a corrupted value): seed it
-		// with now WITHOUT resetting, so an upgrade mid-period never wipes
-		// current-window usage. The first reset then happens at the first
-		// scheduled moment after this point.
-		if err := s.sysCfg.SetAll(map[string]string{
-			CfgKeyQuotaLastResetAt: now.Format(time.RFC3339),
-		}); err != nil {
+// withPeriod lets ordinary reports proceed concurrently. At a boundary the
+// first writer renews all participating accounts, advances the watermark and
+// bills the triggering report in one transaction. A failed commit changes none
+// of them. All Manager entry points share the same config instance.
+func (s *SystemConfigService) withPeriod(db *gorm.DB, clock func() time.Time, apply func(*gorm.DB, time.Time, time.Time) error) (int64, bool, error) {
+	s.periodMu.RLock()
+	exclusive := false
+	defer func() {
+		if exclusive {
+			s.periodMu.Unlock()
+		} else {
+			s.periodMu.RUnlock()
+		}
+	}()
+	for {
+		now := clock().UTC()
+		day, loc := quotaResetDay(s), quotaResetLocation(s)
+		period := nextResetMoment(now, day, loc).AddDate(0, -1, 0)
+		raw, getErr := s.Get(CfgKeyQuotaLastResetAt)
+		if getErr != nil && !errors.Is(getErr, gorm.ErrRecordNotFound) {
+			return 0, false, getErr
+		}
+		wm, err := time.Parse(time.RFC3339, raw)
+		due := err == nil && wm.Before(period)
+		if !due && err == nil {
+			if apply == nil {
+				return 0, false, nil
+			}
+			return 0, false, db.Transaction(func(tx *gorm.DB) error { return apply(tx, now, period) })
+		}
+		if !exclusive {
+			s.periodMu.RUnlock()
+			s.periodMu.Lock()
+			exclusive = true
+			continue
+		}
+		target := period
+		if !due {
+			target = now
+		} // Upgrade safety: seed without discarding current usage.
+		row := model.SystemConfig{Key: CfgKeyQuotaLastResetAt, Value: target.Format(time.RFC3339)}
+		var count int64
+		err = db.Transaction(func(tx *gorm.DB) error {
+			if due {
+				n, e := NewUserService(tx, s).ResetDueQuotas()
+				if e != nil {
+					return e
+				}
+				count = n
+			}
+			if e := tx.Save(&row).Error; e != nil {
+				return e
+			}
+			if apply != nil {
+				return apply(tx, now, period)
+			}
+			return nil
+		})
+		if err != nil {
 			return 0, false, err
 		}
-		if parseErr != nil && getErr == nil {
-			log.Warnf("quota reset: unparseable %s=%q, reseeded watermark at %s",
-				CfgKeyQuotaLastResetAt, wmStr, now.Format(time.RFC3339))
-		} else {
-			log.Infof("quota reset: watermark initialized at %s", now.Format(time.RFC3339))
+		s.mu.Lock()
+		if s.cache == nil {
+			s.cache = map[string]string{}
 		}
+		s.cache[row.Key] = row.Value
+		s.mu.Unlock()
+		if due {
+			log.Infof("reset monthly quota for %d users at %s", count, row.Value)
+		}
+		return count, due, nil
+	}
+}
+func (s *UserService) ResetMonthlyQuotasIfDue(now time.Time) (int64, bool, error) {
+	if s.sysCfg == nil {
 		return 0, false, nil
 	}
-
-	next := nextResetMoment(watermark, day, loc)
-	if now.Before(next) {
-		return 0, false, nil
-	}
-	// Catch-up: if several scheduled moments elapsed while the process was
-	// down, the current period still needs exactly one reset, so fast-forward
-	// the watermark target to the latest moment that has already passed.
-	for {
-		following := nextResetMoment(next, day, loc)
-		if following.After(now) {
-			break
-		}
-		next = following
-	}
-
-	n, err = s.ResetDueQuotas()
-	if err != nil {
-		// Watermark untouched: the next poll retries the same moment.
-		return 0, false, err
-	}
-	// Record the scheduled moment (not now) so the cadence stays aligned to
-	// wall-clock even after a late catch-up run.
-	if err := s.sysCfg.SetAll(map[string]string{
-		CfgKeyQuotaLastResetAt: next.Format(time.RFC3339),
-	}); err != nil {
-		log.Errorf("quota reset: advancing watermark: %v", err)
-	}
-	log.Infof("reset monthly quota for %d users (scheduled %s, day %d, %s)",
-		n, next.Format(time.RFC3339), day, loc)
-	return n, true, nil
+	return s.sysCfg.withPeriod(s.db, func() time.Time { return now }, nil)
 }

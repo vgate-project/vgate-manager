@@ -14,9 +14,15 @@ import (
 )
 
 type ServerService struct {
-	db *gorm.DB
+	periods   *SystemConfigService
+	onTraffic func([]wire.UserTraffic)
+	db        *gorm.DB
 }
 
+func (s *ServerService) configureBilling(cfg *SystemConfigService, notify func([]wire.UserTraffic)) {
+	s.periods = cfg
+	s.onTraffic = notify
+}
 func NewServerService(db *gorm.DB) *ServerService {
 	return &ServerService{db: db}
 }

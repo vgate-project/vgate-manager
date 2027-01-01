@@ -4,7 +4,6 @@ package api
 
 import (
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -18,6 +17,7 @@ import (
 	"github.com/vgate-project/vgate-manager/internal/payment/paypal"
 	"github.com/vgate-project/vgate-manager/internal/payment/stripe"
 	"github.com/vgate-project/vgate-manager/internal/payment/wechat"
+	"github.com/vgate-project/vgate-manager/internal/scheduler"
 	"github.com/vgate-project/vgate-manager/internal/service"
 )
 
@@ -29,6 +29,15 @@ import (
 // srv is the live *http.Server; the system-config handler hot-applies server
 // read/write timeouts to it on save.
 func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sysCfg *service.SystemConfigService, srv *http.Server) *gin.Engine {
+	return BuildRouter(db, cfg, authSvc, sysCfg, srv, scheduler.New(nil)).Engine
+}
+
+type App struct {
+	*gin.Engine
+	StopBot func()
+}
+
+func BuildRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sysCfg *service.SystemConfigService, srv *http.Server, jobs *scheduler.Scheduler) App {
 	if cfg.Log.Level == "debug" || cfg.Log.Level == "trace" {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -122,7 +131,6 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 	ticketSvc.SetTelegramService(telegramSvc)
 	// Let the bot reply to tickets from Telegram by quoting the notification.
 	telegramSvc.SetTicketService(ticketSvc)
-	telegramSvc.Run()
 
 	// Traffic reminder engine: hourly scan that notifies capped users when
 	// they cross the global usage-% threshold or have few days left before the
@@ -131,14 +139,6 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 	reminderSvc := service.NewReminderService(db, sysCfg)
 	reminderSvc.SetEmailService(emailSvc)
 	reminderSvc.SetTelegramService(telegramSvc)
-	go func() {
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			reminderSvc.CheckAndSend(time.Now())
-		}
-	}()
-
 	// User-facing invite + announcement handlers (used in the userProtected group).
 	userInviteH := handler.NewUserInviteHandler(inviteSvc)
 	userRedemptionH := handler.NewUserRedemptionHandler(redemptionSvc)
@@ -240,6 +240,7 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 	// bot lifecycle was already started above; this only supplies deps.)
 	telegramSvc.SetNodeService(nodeSvc)
 	telegramSvc.SetStatsService(statsSvc)
+	service.RegisterJobs(jobs, db, sysCfg, serverSvc, telegramSvc, reminderSvc)
 
 	adminAuthH := handler.NewAdminAuthHandler(authSvc, captchaSvc, sysCfg)
 	adminNodeH := handler.NewAdminNodeHandler(nodeSvc)
@@ -360,6 +361,27 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 	superAuth := admin.Group("")
 	superAuth.Use(middleware.RequireSuperAdmin(authSvc))
 	{
+		superAuth.GET("/jobs", func(c *gin.Context) { c.JSON(200, jobs.List()) })
+		superAuth.GET("/jobs/:name/history", func(c *gin.Context) {
+			h := jobs.History(c.Param("name"))
+			if h == nil {
+				c.JSON(404, gin.H{"error": "unknown job"})
+				return
+			}
+			c.JSON(200, h)
+		})
+		superAuth.POST("/jobs/:name/run", func(c *gin.Context) {
+			err := jobs.Trigger(c.Param("name"))
+			if err != nil {
+				code := 409
+				if err == scheduler.ErrUnknown {
+					code = 404
+				}
+				c.JSON(code, gin.H{"error": err.Error()})
+				return
+			}
+			c.Status(http.StatusAccepted)
+		})
 		superAuth.GET("/admins", adminAdminH.List)
 		superAuth.POST("/admins", adminAdminH.Create)
 		superAuth.GET("/admins/:id", adminAdminH.Get)
@@ -387,5 +409,5 @@ func NewRouter(db *gorm.DB, cfg *config.Config, authSvc *service.AuthService, sy
 		superAuth.POST("/users/zombies/cleanup", adminUserH.CleanupZombies)
 	}
 
-	return r
+	return App{r, telegramSvc.Stop}
 }

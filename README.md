@@ -404,18 +404,34 @@ port)` keeps sibling entry points distinct, and on PostgreSQL a foreign key `fk_
 
 ## Background tasks
 
-Several jobs run automatically (started in `cmd/root.go`):
+The Manager starts seven jobs from `internal/service/jobs.go`. Run one Manager per database.
+A job cannot overlap itself. Failures retry with exponential backoff, capped at 32 minutes
+or the next regular run, whichever comes first. SIGINT and SIGTERM cancel jobs and allow
+up to 45 seconds for shutdown.
 
-- **Expired-order closer** — every 5 minutes (`orderSvc.CloseExpired`).
-- **Hourly-stats pruning** — once at startup, then every 24 hours (deletes `traffic_hourly_stats`
-  rows older than 48h).
-- **Quota reset** — once at startup, then every 24 hours (resets usage counters on `quota.reset_day`).
-- **Traffic-reminder scanner** — every hour (`reminderSvc.CheckAndSend`): sends threshold/days-left
-  reminders on each user's chosen channel (`none` / `email` / `telegram`).
+| Job | Schedule |
+| --- | --- |
+| Close expired pending orders | Startup and every minute |
+| Prune statistics, report IDs and saved runs | Startup and 03:00 in the quota timezone, 30-day retention |
+| Check monthly quota reset | Startup, configured local midnight on the reset day, config changes and traffic reports |
+| Reconcile Telegram bot | Startup, configuration changes and every 5 minutes |
+| Monitor real nodes | Startup and every minute |
+| Check traffic alerts | Affected accounts after reports, full check every 15 minutes |
+| Send usage reminders | Hourly, in batches of 100 eligible accounts |
 
-The Telegram bot (when enabled) additionally reconciles its long-poll loop every 15s and runs its
-own node-up/down (1 min) and traffic-exceeded (15 min) monitors inside `internal/service/telegram.go`.
-Hourly traffic is aggregated **as nodes report it** (event-driven), not by a scheduled job.
+Super admins can use **Scheduled Jobs** or `GET /api/v1/admin/jobs`,
+`GET /api/v1/admin/jobs/:name/history` and `POST /api/v1/admin/jobs/:name/run`.
+A manual request returns 202 when accepted, 409 when busy and 404 for unknown names.
+The quota action only checks for a due reset. The most recent 20 runs per job are
+available in memory. Manual runs, errors, scheduled quota checks, cleanup and reminder
+runs are saved in `scheduler_runs`. A report-triggered reset is recorded by its
+transactional watermark and Manager log.
+
+Upgrade Manager before Server. Updated nodes send Unix minute buckets and should keep
+their clocks synchronized. Legacy reports use Manager receipt time. A delayed previous-period
+delta still contributes to historical statistics and eligible package consumption, without
+debiting the new base quota. Reset and watermark updates commit together. The first run
+without a valid watermark initializes it without clearing existing usage.
 
 ## Testing
 

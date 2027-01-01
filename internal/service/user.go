@@ -400,32 +400,19 @@ func packagePreservingReset(up, down, pkgUsed int64) (int64, int64) {
 // participates in the global monthly reset. It zeroes only the BASE-plan usage,
 // preserving any traffic already charged to traffic packages / redemption
 // grants (which live in package_used_bytes and survive the reset). The reset day
-// itself is global and supplied by system_config (quota.reset_day); the caller
-// (the daily cron) is responsible for only invoking this on that day, so it
-// cannot double-reset within a month. It only affects users with a finite quota
+// itself is global. The caller verifies and advances the watermark in the
+// same transaction. Only users with a finite quota participate
 // (quota_bytes > 0); unlimited users and users who have opted out
 // (quota_reset_enabled = false, e.g. after buying a one-time traffic package)
 // keep their historical stats. Returns the number of users reset.
 func (s *UserService) ResetDueQuotas() (int64, error) {
-	var users []model.User
-	if err := s.db.
-		Where("quota_reset_enabled = ? AND quota_bytes > ?", true, 0).
-		Find(&users).Error; err != nil {
-		return 0, err
-	}
-	var n int64
-	for i := range users {
-		u := &users[i]
-		newUp, newDown := packagePreservingReset(u.UpTotal, u.DownTotal, u.PackageUsedBytes)
-		if err := s.db.Model(u).Updates(map[string]any{
-			"up_total":   newUp,
-			"down_total": newDown,
-		}).Error; err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
+	// Compute both directions from the locked row in one statement. PostgreSQL
+	// and SQLite both evaluate the RHS against the pre-update values.
+	up := "CASE WHEN up_total + down_total > 0 AND package_used_bytes > 0 THEN CAST(ROUND(CAST(package_used_bytes AS DOUBLE PRECISION) * up_total / (up_total + down_total)) AS BIGINT) ELSE 0 END"
+	r := s.db.Model(&model.User{}).Where("quota_reset_enabled = ? AND quota_bytes > 0", true).Updates(map[string]any{
+		"up_total": gorm.Expr(up), "down_total": gorm.Expr("COALESCE(package_used_bytes,0) - (" + up + ")"),
+	})
+	return r.RowsAffected, r.Error
 }
 
 // ListNodesForUser returns the nodes a user can use: nodes at or below the

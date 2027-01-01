@@ -1,8 +1,10 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,9 +23,7 @@ import (
 // commands. Configuration is sourced from SystemConfig (the telegram.* keys)
 // so an admin can enable / reconfigure the bot at runtime without a restart.
 //
-// The bot process is started by NewRouter via Run(). A background watcher
-// reconciles the running bot with the current config (enabled flag, token,
-// admin chat IDs) every few seconds and (re)starts or stops it on change.
+// The scheduler reconciles the bot on configuration changes and periodically.
 type TelegramService struct {
 	db       *gorm.DB
 	sysCfg   *SystemConfigService
@@ -48,6 +48,7 @@ type TelegramService struct {
 	// trafficAlerted guards the "traffic exceeded" alert so it fires once
 	// per user; cleared automatically when the user drops back under quota
 	// (e.g. after a reset).
+	alertMu        sync.Mutex
 	trafficAlerted map[string]bool
 
 	// ticketSvc is injected so an admin can reply to a ticket from Telegram by
@@ -109,47 +110,30 @@ func (s *TelegramService) SetTicketService(svc *TicketService) {
 	s.ticketSvc = svc
 }
 
-// Run starts the bot lifecycle: it reconciles once immediately, then launches
-// background loops for config watching, node liveness, and traffic-threshold
-// monitoring. Run is non-blocking; it returns after spawning the goroutines.
-func (s *TelegramService) Run() {
-	s.reconcile()
-	go func() {
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		for range t.C {
-			s.reconcile()
-		}
-	}()
-	go func() {
-		t := time.NewTicker(1 * time.Minute)
-		defer t.Stop()
-		for range t.C {
-			s.monitorNodes()
-		}
-	}()
-	go func() {
-		t := time.NewTicker(15 * time.Minute)
-		defer t.Stop()
-		for range t.C {
-			s.monitorTraffic()
-		}
-	}()
+func (s *TelegramService) Stop() {
+	s.botMu.Lock()
+	b := s.bot
+	s.bot = nil
+	s.sig = ""
+	s.botMu.Unlock()
+	if b != nil {
+		b.Stop()
+	}
 }
 
 // reconcile compares the current config to the running bot and starts/stops the
 // bot as needed. It is safe to call repeatedly; it is a no-op when nothing
 // changed.
-func (s *TelegramService) reconcile() {
+func (s *TelegramService) reconcile() error {
 	cfg, err := s.sysCfg.GetTelegramConfig()
 	if err != nil {
-		return
+		return err
 	}
 	sig := fmt.Sprintf("%v|%s", cfg.Enabled, cfg.BotToken)
 	s.botMu.Lock()
 	defer s.botMu.Unlock()
 	if sig == s.sig {
-		return
+		return nil
 	}
 	// Config changed: tear down the old bot (if any) before (re)starting.
 	if s.bot != nil {
@@ -159,20 +143,21 @@ func (s *TelegramService) reconcile() {
 	s.sig = sig
 	if !cfg.Enabled || cfg.BotToken == "" {
 		log.Infof("telegram: bot stopped (enabled=%v, token_set=%v)", cfg.Enabled, cfg.BotToken != "")
-		return
+		return nil
 	}
 	b, err := tb.NewBot(tb.Settings{
-		Token:  cfg.BotToken,
+		Token: cfg.BotToken, Client: &http.Client{Timeout: 20 * time.Second},
 		Poller: &tb.LongPoller{Timeout: 10 * time.Second},
 	})
 	if err != nil {
-		log.Errorf("telegram: failed to init bot: %v", err)
-		return
+		s.sig = ""
+		return errors.New("telegram bot initialization failed")
 	}
 	s.registerHandlers(b)
 	s.bot = b
 	go b.Start()
 	log.Infof("telegram: bot started (user_bot=%v)", cfg.UserBotEnabled)
+	return nil
 }
 
 // liveBot returns the currently running bot (or nil). Callers must not hold
@@ -209,46 +194,53 @@ func (s *TelegramService) linkedAdminChatIDs() []int64 {
 	return ids
 }
 
-// SendToAdmin delivers text to every linked admin chat. It is a no-op
-// when Telegram is disabled or the bot is not running.
-func (s *TelegramService) SendToAdmin(text string) {
+// SendToAdmin reports delivery failures without including credentials.
+func (s *TelegramService) SendToAdmin(text string) error {
 	cfg, err := s.sysCfg.GetTelegramConfig()
 	if err != nil || !cfg.Enabled {
-		return
+		return err
 	}
 	bot := s.liveBot()
 	if bot == nil {
-		return
+		return errors.New("telegram bot unavailable")
 	}
-	for _, id := range s.linkedAdminChatIDs() {
+	var ids []int64
+	if err := s.db.Model(&model.Admin{}).Where("telegram_id <> 0").Pluck("telegram_id", &ids).Error; err != nil {
+		return err
+	}
+	failed := 0
+	for _, id := range ids {
 		if _, err := bot.Send(&tb.Chat{ID: id}, text); err != nil {
-			log.Warnf("telegram: failed to send admin message to %d: %v", id, err)
+			failed++
 		}
 	}
+	if failed > 0 {
+		return fmt.Errorf("telegram delivery failed for %d admin chats", failed)
+	}
+	return nil
 }
 
 // NotifyUser delivers text to a single user's linked Telegram chat. It is a
 // no-op when Telegram is disabled, the bot is not running, or the user has not
 // linked a chat / opted out of notifications.
-func (s *TelegramService) NotifyUser(userID, text string) {
+func (s *TelegramService) NotifyUser(userID, text string) (bool, error) {
 	cfg, err := s.sysCfg.GetTelegramConfig()
 	if err != nil || !cfg.Enabled || !cfg.UserBotEnabled {
-		return
+		return false, err
 	}
 	var u model.User
-	if err := s.db.First(&u, "id = ?", userID).Error; err != nil {
-		return
+	if err := s.db.Select("telegram_id", "telegram_notify").First(&u, "id = ?", userID).Error; err != nil {
+		return false, err
 	}
 	if u.TelegramID == 0 || !u.TelegramNotify {
-		return
+		return false, nil
 	}
 	bot := s.liveBot()
 	if bot == nil {
-		return
+		return false, errors.New("telegram bot unavailable")
 	}
-	if _, err := bot.Send(&tb.Chat{ID: u.TelegramID}, text); err != nil {
-		log.Warnf("telegram: failed to notify user %s: %v", userID, err)
-	}
+	_, err = bot.Send(&tb.Chat{ID: u.TelegramID}, text)
+	return err == nil, err
 }
 
 // NotifyAdminsTicket sends a ticket summary to every admin chat so they can
@@ -375,10 +367,10 @@ func (s *TelegramService) adminIDForChat(chatID int64) (string, error) {
 
 // NotifyAdminEvent sends text to admins for the named event, but only if that
 // event's toggle (telegram.alert_*) is enabled. Unknown event keys are dropped.
-func (s *TelegramService) NotifyAdminEvent(eventKey, text string) {
+func (s *TelegramService) NotifyAdminEvent(eventKey, text string) error {
 	cfg, err := s.sysCfg.GetTelegramConfig()
 	if err != nil || !cfg.Enabled {
-		return
+		return err
 	}
 	var on bool
 	switch eventKey {
@@ -395,12 +387,12 @@ func (s *TelegramService) NotifyAdminEvent(eventKey, text string) {
 	case CfgKeyAlertAnnouncement:
 		on = cfg.AlertAnnouncement
 	default:
-		return
+		return err
 	}
 	if !on {
-		return
+		return err
 	}
-	s.SendToAdmin(text)
+	return s.SendToAdmin(text)
 }
 
 // BroadcastToUsers delivers text to every linked user who opted into Telegram
@@ -435,10 +427,10 @@ func (s *TelegramService) BroadcastToUsers(text string) (sent, total int) {
 // Virtual child nodes (parent_id IS NOT NULL) never poll and would always
 // appear offline, so they are excluded — alerts only fire for nodes that
 // actually produce traffic data.
-func (s *TelegramService) monitorNodes() {
+func (s *TelegramService) monitorNodes(ctx context.Context) error {
 	var nodes []model.Node
-	if err := s.db.Where("parent_id IS NULL").Find(&nodes).Error; err != nil {
-		return
+	if err := s.db.WithContext(ctx).Where("parent_id IS NULL").Find(&nodes).Error; err != nil {
+		return err
 	}
 	for i := range nodes {
 		n := &nodes[i]
@@ -451,37 +443,72 @@ func (s *TelegramService) monitorNodes() {
 		if online == prev {
 			continue
 		}
-		s.prevOnline[n.ID] = online
-		if online {
-			s.NotifyAdminEvent(CfgKeyAlertNodeUp, fmt.Sprintf("Node %q is back online.", n.Name))
-		} else {
-			s.NotifyAdminEvent(CfgKeyAlertNodeDown, fmt.Sprintf("Node %q went offline.", n.Name))
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		key, msg := CfgKeyAlertNodeDown, fmt.Sprintf("Node %q went offline.", n.Name)
+		if online {
+			key, msg = CfgKeyAlertNodeUp, fmt.Sprintf("Node %q is back online.", n.Name)
+		}
+		if err := s.NotifyAdminEvent(key, msg); err != nil {
+			return err
+		}
+		s.prevOnline[n.ID] = online
 	}
+	return nil
 }
 
 // monitorTraffic scans users with a finite quota and alerts once when their
 // cumulative usage reaches the quota. The guard is cleared automatically when a
 // user drops back under quota (e.g. after a monthly / plan reset).
-func (s *TelegramService) monitorTraffic() {
+func (s *TelegramService) monitorTraffic(ctx context.Context, emails []string) error {
+	cfg, err := s.sysCfg.GetTelegramConfig()
+	if err != nil || !cfg.Enabled || !cfg.AlertTraffic {
+		return err
+	}
+	q := s.db.WithContext(ctx).Select("id,email,up_total,down_total,quota_bytes").Where("quota_bytes > 0")
+	full := len(emails) == 0
+	if full {
+		q = q.Where("up_total + down_total >= quota_bytes")
+	} else {
+		q = q.Where("email IN ?", emails)
+	}
+	seen := map[string]bool{}
 	var users []model.User
-	if err := s.db.Where("quota_bytes > 0").Find(&users).Error; err != nil {
-		return
-	}
-	for i := range users {
-		u := &users[i]
-		over := (u.UpTotal + u.DownTotal) >= u.QuotaBytes
-		if over {
-			if !s.trafficAlerted[u.ID] {
-				s.trafficAlerted[u.ID] = true
-				s.NotifyAdminEvent(CfgKeyAlertTrafficExceeded,
-					fmt.Sprintf("User %s has exceeded the traffic quota (%s / %s).",
-						u.Email, formatBytes(u.UpTotal+u.DownTotal), formatBytes(u.QuotaBytes)))
+	err = q.FindInBatches(&users, 100, func(_ *gorm.DB, _ int) error {
+		for _, u := range users {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-		} else {
-			delete(s.trafficAlerted, u.ID)
+			if u.UpTotal+u.DownTotal < u.QuotaBytes {
+				s.clearAlert(u.ID)
+				continue
+			}
+			seen[u.ID] = true
+			s.alertMu.Lock()
+			alerted := s.trafficAlerted[u.ID]
+			s.trafficAlerted[u.ID] = true
+			s.alertMu.Unlock()
+			if !alerted {
+				if err := s.NotifyAdminEvent(CfgKeyAlertTrafficExceeded, fmt.Sprintf("User %s has exceeded the traffic quota (%s / %s).", u.Email, formatBytes(u.UpTotal+u.DownTotal), formatBytes(u.QuotaBytes))); err != nil {
+					s.clearAlert(u.ID)
+					return err
+				}
+			}
 		}
+		return nil
+	}).Error
+	if full && err == nil {
+		s.alertMu.Lock()
+		s.trafficAlerted = seen
+		s.alertMu.Unlock()
 	}
+	return err
+}
+func (s *TelegramService) clearAlert(id string) {
+	s.alertMu.Lock()
+	defer s.alertMu.Unlock()
+	delete(s.trafficAlerted, id)
 }
 
 // registerHandlers wires the inbound command handlers onto a telebot instance.
@@ -549,7 +576,7 @@ func (s *TelegramService) handleBind(c tb.Context, code string) error {
 	if err := s.db.Save(&u).Error; err != nil {
 		return c.Send("Failed to link your account. Please try again.")
 	}
-	delete(s.trafficAlerted, u.ID)
+	s.clearAlert(u.ID)
 	if err := c.Send(fmt.Sprintf("Your Telegram account is now linked to %s.", u.Email)); err != nil {
 		return err
 	}
@@ -889,7 +916,7 @@ func (s *TelegramService) UnbindByUser(userID string) error {
 	if res.Error != nil {
 		return res.Error
 	}
-	delete(s.trafficAlerted, userID)
+	s.clearAlert(userID)
 	return nil
 }
 

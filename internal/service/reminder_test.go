@@ -44,10 +44,11 @@ type fakeTGCall struct {
 	userID, text string
 }
 
-func (f *fakeTG) NotifyUser(userID, text string) {
+func (f *fakeTG) NotifyUser(userID, text string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, fakeTGCall{userID, text})
+	return true, nil
 }
 
 func (f *fakeTG) count() int {

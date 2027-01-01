@@ -172,20 +172,20 @@ func sendReal(cfg EmailConfig, to, subject, htmlBody string) error {
 	msg := buildMessage(formatFrom(cfg.FromName, cfg.From), to, subject, htmlBody)
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 
-	var c *smtp.Client
-	var err error
-	switch cfg.Security {
-	case "ssl":
-		conn, derr := tls.Dial("tcp", addr, &tls.Config{ServerName: cfg.Host})
-		if derr != nil {
-			return fmt.Errorf("smtp tls dial: %w", derr)
-		}
-		c, err = smtp.NewClient(conn, cfg.Host)
-	default:
-		c, err = smtp.Dial(addr)
-	}
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("smtp dial: %w", err)
+	}
+	defer conn.Close()
+	if err = conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
+	if cfg.Security == "ssl" {
+		conn = tls.Client(conn, &tls.Config{ServerName: cfg.Host})
+	}
+	c, err := smtp.NewClient(conn, cfg.Host)
+	if err != nil {
+		return fmt.Errorf("smtp greeting: %w", err)
 	}
 	defer c.Quit()
 

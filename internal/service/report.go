@@ -25,7 +25,7 @@ type charge struct{ up, down, pkg int64 }
 type entry struct{ user, node string }
 
 func (s *ServerService) ReportBatch(node, id string, ds []wire.UserTraffic) error {
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	apply := func(tx *gorm.DB, now, period time.Time) error {
 		if id != "" {
 			r := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TrafficReport{NodeID: node, ReportID: id})
 			if r.Error != nil || r.RowsAffected == 0 {
@@ -60,28 +60,66 @@ func (s *ServerService) ReportBatch(node, id string, ds []wire.UserTraffic) erro
 		}
 		// All transactions lock users in the same order, even across chunk boundaries.
 		sort.Strings(emails)
-		now := tx.NowFunc().UTC()
+
 		for len(emails) > 0 {
 			n := min(len(emails), reportChunk)
 			var users []model.User
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "email").Where("enabled = ? AND email IN ?", true, emails[:n]).Order("email").Find(&users).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "email", "quota_reset_enabled", "quota_bytes").Where("enabled = ? AND email IN ?", true, emails[:n]).Order("email").Find(&users).Error; err != nil {
 				return err
 			}
 			if len(users) < n {
 				log.Warnf("skipped %d unknown or disabled users on %s", n-len(users), node)
 			}
 			if len(users) > 0 {
-				if err := chargeUsers(tx, users, byEmail, node, rates, now); err != nil {
-					return err
+				// Lock users once, then bill observed minutes chronologically so
+				// delayed reports consume applicable packages before current traffic.
+				buckets := map[int64]map[string][]wire.UserTraffic{}
+				var minutes []int64
+				for _, u := range users {
+					for _, d := range byEmail[u.Email] {
+						m := d.Minute
+						if m <= 0 || m > now.Unix()/60 {
+							m = 0
+						}
+						if buckets[m] == nil {
+							buckets[m] = map[string][]wire.UserTraffic{}
+							minutes = append(minutes, m)
+						}
+						buckets[m][u.Email] = append(buckets[m][u.Email], d)
+					}
+				}
+				sort.Slice(minutes, func(i, j int) bool { return minutes[i] != 0 && (minutes[j] == 0 || minutes[i] < minutes[j]) })
+				for _, m := range minutes {
+					at := now
+					if m != 0 {
+						at = time.Unix(m*60, 0).UTC()
+					}
+					var active []model.User
+					for _, u := range users {
+						if len(buckets[m][u.Email]) > 0 {
+							active = append(active, u)
+						}
+					}
+					if err := chargeUsers(tx, active, buckets[m], node, rates, at, period); err != nil {
+						return err
+					}
 				}
 			}
 			emails = emails[n:]
 		}
 		return nil
-	})
+	}
+	if s.periods == nil {
+		return s.db.Transaction(func(tx *gorm.DB) error { return apply(tx, tx.NowFunc().UTC(), time.Time{}) })
+	}
+	_, _, err := s.periods.withPeriod(s.db, s.db.NowFunc, apply)
+	if err == nil && len(ds) > 0 && s.onTraffic != nil {
+		s.onTraffic(ds)
+	}
+	return err
 }
 
-func chargeUsers(tx *gorm.DB, users []model.User, byEmail map[string][]wire.UserTraffic, node string, rates map[string]float64, now time.Time) error {
+func chargeUsers(tx *gorm.DB, users []model.User, byEmail map[string][]wire.UserTraffic, node string, rates map[string]float64, now, period time.Time) error {
 	ids := make([]string, 0, len(users))
 	totals := map[string]*charge{}
 	stats := map[entry]*model.TrafficHourlyStat{}
@@ -119,6 +157,9 @@ func chargeUsers(tx *gorm.DB, users []model.User, byEmail map[string][]wire.User
 	}
 	var deductions []deduction
 	for _, g := range grants {
+		if !g.GrantedAt.Before(now.Truncate(time.Minute).Add(time.Minute)) {
+			continue
+		}
 		c := totals[g.UserID]
 		take := min(g.RemainingBytes(), c.up+c.down-c.pkg)
 		if take == 0 {
@@ -134,7 +175,15 @@ func chargeUsers(tx *gorm.DB, users []model.User, byEmail map[string][]wire.User
 		}
 		deductions = deductions[n:]
 	}
-	updates := map[string]any{"last_traffic_at": now}
+	if now.Before(period) {
+		for _, u := range users {
+			if u.QuotaResetEnabled && u.QuotaBytes > 0 {
+				c := totals[u.ID]
+				c.up, c.down = packagePreservingReset(c.up, c.down, c.pkg)
+			}
+		}
+	}
+	updates := map[string]any{"last_traffic_at": gorm.Expr("CASE WHEN last_traffic_at IS NULL OR last_traffic_at < ? THEN ? ELSE last_traffic_at END", now, now)}
 	for _, col := range []string{"up_total", "down_total", "package_used_bytes"} {
 		var args []any
 		for _, id := range ids {

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -18,14 +19,14 @@ type reminderEmailSender interface {
 // reminderTelegramSender delivers a single plain-text message to a user's
 // linked Telegram chat. *TelegramService satisfies it.
 type reminderTelegramSender interface {
-	NotifyUser(userID, text string)
+	NotifyUser(userID, text string) (bool, error)
 }
 
 // ReminderService scans capped users and sends a best-effort traffic reminder
 // when they cross a global usage-% threshold or have few days left before the
 // monthly quota reset. Delivery uses the user's chosen channel (email or
 // Telegram); the send frequency is bounded by a per-user cooldown so users
-// aren't spammed. It is driven by an hourly background ticker (see router.go).
+// aren't spammed. The scheduler runs it hourly.
 type ReminderService struct {
 	db          *gorm.DB
 	sysCfg      *SystemConfigService
@@ -48,96 +49,115 @@ func (s *ReminderService) SetTelegramService(t reminderTelegramSender) { s.teleg
 // CheckAndSend evaluates every capped user against the global reminder rules
 // and delivers any due reminders. It is safe to call repeatedly (idempotent
 // via the per-user cooldown). now should normally be time.Now().
-func (s *ReminderService) CheckAndSend(now time.Time) {
+func (s *ReminderService) CheckAndSend(now time.Time) error {
+	return s.check(context.Background(), now)
+}
+func (s *ReminderService) check(ctx context.Context, now time.Time) error {
 	cfg, err := s.sysCfg.GetReminderConfig()
 	if err != nil {
-		log.Errorf("traffic reminder: reading config: %v", err)
-		return
+		return err
 	}
 	if !cfg.Enabled {
-		return
+		return nil
 	}
 	resetDay := quotaResetDay(s.sysCfg)
 	resetLoc := quotaResetLocation(s.sysCfg)
 
+	days := daysUntilReset(resetDay, now, resetLoc)
+	q := s.db.WithContext(ctx).Where("quota_bytes > 0 AND COALESCE(reminder_channel,'') <> 'none'").
+		Where("last_traffic_reminder_at IS NULL OR last_traffic_reminder_at <= ?", now.Add(-time.Duration(cfg.CooldownDays)*24*time.Hour)).
+		Where("(up_total + down_total)*100.0 >= quota_bytes*CAST(? AS DOUBLE PRECISION) OR (quota_reset_enabled = ? AND ?)", cfg.PctThreshold, true, days <= cfg.DaysThreshold)
+	sent, failed := 0, 0
 	var users []model.User
-	if err := s.db.Where("quota_bytes > ?", 0).Find(&users).Error; err != nil {
-		log.Errorf("traffic reminder: loading users: %v", err)
-		return
+	err = q.FindInBatches(&users, 100, func(_ *gorm.DB, _ int) error {
+		for i := range users {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			u := users[i]
+			// Users who explicitly disabled reminders are skipped entirely.
+			if u.ReminderChannel == "none" {
+				continue
+			}
+			used := u.UpTotal + u.DownTotal
+			var pct float64
+			if u.QuotaBytes > 0 {
+				pct = float64(used) / float64(u.QuotaBytes) * 100
+			}
+			usageTrig := cfg.PctThreshold > 0 && pct >= float64(cfg.PctThreshold)
+
+			daysLeft := -1
+			if u.QuotaResetEnabled {
+				daysLeft = days
+			}
+			daysTrig := u.QuotaResetEnabled && cfg.DaysThreshold >= 0 &&
+				daysLeft >= 0 && daysLeft <= cfg.DaysThreshold
+
+			if !usageTrig && !daysTrig {
+				continue
+			}
+
+			// Cooldown: skip if a reminder was sent within the cooldown window.
+			if u.LastTrafficReminderAt != nil &&
+				now.Sub(*u.LastTrafficReminderAt) < time.Duration(cfg.CooldownDays)*24*time.Hour {
+				continue
+			}
+
+			ch := resolveReminderChannel(u, u.ReminderChannel)
+			if ch == "none" {
+				// No usable channel (e.g. auto with neither Telegram linked nor a
+				// verified email). Leave last_traffic_reminder_at unset so a
+				// reminder is sent once the user links a channel.
+				continue
+			}
+
+			subject, html, text := buildReminderMessage(u, pct, daysLeft)
+			delivered := false
+			switch ch {
+			case "email":
+				if u.Email == "" || s.emailSvc == nil {
+					continue
+				}
+				if err := s.emailSvc.Send(u.Email, subject, html); err != nil {
+					failed++
+					log.Warnf("traffic reminder: email failed for user %s: %v", u.ID, err)
+				} else {
+					delivered = true
+				}
+			case "telegram":
+				if s.telegramSvc == nil {
+					continue
+				}
+				var sendErr error
+				delivered, sendErr = s.telegramSvc.NotifyUser(u.ID, text)
+				if sendErr != nil {
+					failed++
+				}
+			}
+
+			if delivered {
+				if err := s.db.Model(&model.User{}).
+					Where("id = ?", u.ID).
+					Update("last_traffic_reminder_at", now).Error; err != nil {
+					failed++
+					log.Warnf("traffic reminder: stamping last_reminder for user %s: %v", u.ID, err)
+				} else {
+					sent++
+				}
+			}
+		}
+		return nil
+	}).Error
+	if err != nil {
+		return err
 	}
-
-	sent := 0
-	for i := range users {
-		u := users[i]
-		// Users who explicitly disabled reminders are skipped entirely.
-		if u.ReminderChannel == "none" {
-			continue
-		}
-		used := u.UpTotal + u.DownTotal
-		var pct float64
-		if u.QuotaBytes > 0 {
-			pct = float64(used) / float64(u.QuotaBytes) * 100
-		}
-		usageTrig := cfg.PctThreshold > 0 && pct >= float64(cfg.PctThreshold)
-
-		daysLeft := -1
-		if u.QuotaResetEnabled {
-			daysLeft = daysUntilReset(resetDay, now, resetLoc)
-		}
-		daysTrig := u.QuotaResetEnabled && cfg.DaysThreshold >= 0 &&
-			daysLeft >= 0 && daysLeft <= cfg.DaysThreshold
-
-		if !usageTrig && !daysTrig {
-			continue
-		}
-
-		// Cooldown: skip if a reminder was sent within the cooldown window.
-		if u.LastTrafficReminderAt != nil &&
-			now.Sub(*u.LastTrafficReminderAt) < time.Duration(cfg.CooldownDays)*24*time.Hour {
-			continue
-		}
-
-		ch := resolveReminderChannel(u, u.ReminderChannel)
-		if ch == "none" {
-			// No usable channel (e.g. auto with neither Telegram linked nor a
-			// verified email). Leave last_traffic_reminder_at unset so a
-			// reminder is sent once the user links a channel.
-			continue
-		}
-
-		subject, html, text := buildReminderMessage(u, pct, daysLeft)
-		delivered := false
-		switch ch {
-		case "email":
-			if u.Email == "" || s.emailSvc == nil {
-				continue
-			}
-			if err := s.emailSvc.Send(u.Email, subject, html); err != nil {
-				log.Warnf("traffic reminder: email failed for user %s: %v", u.ID, err)
-			} else {
-				delivered = true
-			}
-		case "telegram":
-			if s.telegramSvc == nil {
-				continue
-			}
-			s.telegramSvc.NotifyUser(u.ID, text)
-			delivered = true
-		}
-
-		if delivered {
-			if err := s.db.Model(&model.User{}).
-				Where("id = ?", u.ID).
-				Update("last_traffic_reminder_at", now).Error; err != nil {
-				log.Warnf("traffic reminder: stamping last_reminder for user %s: %v", u.ID, err)
-			} else {
-				sent++
-			}
-		}
+	if failed > 0 {
+		return fmt.Errorf("%d reminder failures", failed)
 	}
 	if sent > 0 {
 		log.Infof("traffic reminder: sent %d reminder(s)", sent)
 	}
+	return nil
 }
 
 // daysUntilReset returns the whole number of calendar days from now until the
@@ -147,12 +167,12 @@ func (s *ReminderService) CheckAndSend(now time.Time) {
 // time.Now().
 func daysUntilReset(resetDay int, now time.Time, loc *time.Location) int {
 	now = now.In(loc)
-	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	startOfDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	var next time.Time
 	if now.Day() < resetDay {
-		next = time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, loc)
+		next = time.Date(now.Year(), now.Month(), resetDay, 0, 0, 0, 0, time.UTC)
 	} else {
-		next = time.Date(now.Year(), now.Month()+1, resetDay, 0, 0, 0, 0, loc)
+		next = time.Date(now.Year(), now.Month()+1, resetDay, 0, 0, 0, 0, time.UTC)
 	}
 	return int(next.Sub(startOfDay).Hours() / 24)
 }

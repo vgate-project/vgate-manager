@@ -2,20 +2,21 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/vgate-project/vgate-manager/config"
 	"github.com/vgate-project/vgate-manager/internal/api"
 	"github.com/vgate-project/vgate-manager/internal/model"
-	"github.com/vgate-project/vgate-manager/internal/payment"
-	"github.com/vgate-project/vgate-manager/internal/payment/alipay"
-	"github.com/vgate-project/vgate-manager/internal/payment/stripe"
-	"github.com/vgate-project/vgate-manager/internal/payment/wechat"
+	"github.com/vgate-project/vgate-manager/internal/scheduler"
 	"github.com/vgate-project/vgate-manager/internal/service"
 
 	"github.com/glebarez/sqlite"
@@ -66,7 +67,7 @@ func run(cmd *cobra.Command) {
 	}
 
 	if err := db.AutoMigrate(
-		&model.Admin{},
+		&scheduler.Run{}, &model.Admin{},
 		&model.Node{},
 		&model.User{},
 		&model.UserNode{},
@@ -146,65 +147,34 @@ func run(cmd *cobra.Command) {
 		ReadTimeout:  time.Duration(merged.Server.ReadTimeoutSecs) * time.Second,
 		WriteTimeout: time.Duration(merged.Server.WriteTimeoutSecs) * time.Second,
 	}
-	r := api.NewRouter(db, merged, authSvc, sysCfg, srv)
-	srv.Handler = r
-
-	// Periodically close orders that were never paid (alipay also auto-closes,
-	// but this guarantees the local status reflects reality). Safe to re-run:
-	// it only flips pending→closed and never grants benefits.
-	payments := payment.NewRegistry(sysCfg.GetAll)
-	alipay.Register(payments)
-	wechat.Register(payments)
-	stripe.Register(payments)
-	balanceSvc := service.NewBalanceService(db)
-	orderSvc := service.NewOrderService(db, sysCfg, payments, balanceSvc)
-	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			if n, err := orderSvc.CloseExpired(); err != nil {
-				log.Errorf("closing expired orders: %v", err)
-			} else if n > 0 {
-				log.Infof("closed %d expired orders", n)
-			}
-		}
-	}()
-
-	// Clean up old hourly stats: the dashboard needs the last 48h, the traffic
-	// detail pages keep 30 days of records (see hourlyStatRetention).
-	statsSvc := service.NewStatsService(db)
-	go func() {
-		if err := statsSvc.DeleteOldHourlyStats(); err != nil {
-			log.Errorf("initial stats aggregation: %v", err)
-		}
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := statsSvc.DeleteOldHourlyStats(); err != nil {
-				log.Errorf("hourly stats aggregation: %v", err)
-			}
-		}
-	}()
-
-	// Monthly quota reset: users opted into the global reset get their usage
-	// counters zeroed at 00:00 on the configured reset day (system_config
-	// quota.reset_day) in quota.reset_timezone. The hourly poll compares now
-	// against a persisted high-water mark (quota.last_reset_at), so the fire
-	// time is independent of process start, restarts never double-reset, and
-	// downtime at the scheduled moment is caught up on the next poll.
-	userSvc := service.NewUserService(db, sysCfg)
-	go func() {
-		runQuotaResetPoll(userSvc)
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			runQuotaResetPoll(userSvc)
-		}
-	}()
-
+	jobs := scheduler.New(db)
+	app := api.BuildRouter(db, merged, authSvc, sysCfg, srv, jobs)
+	srv.Handler = app.Engine
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	jobs.Start(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
 	log.Infof("vgate manager listening on %s", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("server error: %v", err)
+	select {
+	case <-ctx.Done():
+	case err := <-done:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}
+	cancel()
+	shutdown, release := context.WithTimeout(context.Background(), 45*time.Second)
+	defer release()
+	stopped := make(chan struct{})
+	go func() { jobs.Stop(); app.StopBot(); close(stopped) }()
+	if err := srv.Shutdown(shutdown); err != nil {
+		log.Warn(err)
+	}
+	select {
+	case <-shutdown.Done():
+		log.Warn("shutdown timeout")
+	case <-stopped:
 	}
 }
 
@@ -222,23 +192,23 @@ func applyLogger(lc config.LogConfig) {
 	}
 }
 
-// runQuotaResetPoll runs one hourly check of the monthly quota reset. All the
-// scheduling logic (reset day, timezone, idempotency watermark, catch-up)
-// lives in UserService.ResetMonthlyQuotasIfDue; this only reports errors so a
-// transient failure is retried by the next tick.
-func runQuotaResetPoll(svc *service.UserService) {
-	if _, _, err := svc.ResetMonthlyQuotasIfDue(time.Now()); err != nil {
-		log.Errorf("quota reset: %v", err)
-	}
-}
-
 func initDB(cfg *config.Config) (*gorm.DB, error) {
 	var dialector gorm.Dialector
 	switch cfg.DB.Dialect {
 	case "postgres":
 		dialector = postgres.Open(cfg.DB.DSN)
 	default:
-		dialector = sqlite.Open(cfg.DB.DSN)
+		// Give concurrent startup jobs and reports time to release SQLite's
+		// writer lock. Respect an explicit timeout in the deployment DSN.
+		dsn := cfg.DB.DSN
+		if !strings.Contains(strings.ToLower(dsn), "busy_timeout") {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
+			dsn += sep + "_pragma=busy_timeout(5000)"
+		}
+		dialector = sqlite.Open(dsn)
 	}
 	db, err := gorm.Open(dialector, &gorm.Config{})
 	if err != nil {

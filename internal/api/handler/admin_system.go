@@ -142,7 +142,7 @@ func (h *SystemHandler) Update(c *gin.Context) {
 		}
 	}
 	// Validate the monthly quota-reset keys: a bad value would otherwise be
-	// read once an hour and only produce a warning in the logs.
+	// applied to both scheduled resets and incoming traffic reports.
 	if v, ok := body[service.CfgKeyQuotaResetDay]; ok {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 28 {

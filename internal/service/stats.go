@@ -28,10 +28,25 @@ const hourlyStatRetention = 30 * 24 * time.Hour
 // snapshots — it only expires stale rows. Idempotent.
 func (s *StatsService) DeleteOldHourlyStats() error {
 	cutoff := time.Now().UTC().Truncate(time.Hour).Add(-hourlyStatRetention)
-	if err := s.db.Where("created_at < ?", cutoff).Delete(&model.TrafficReport{}).Error; err != nil {
-		return err
+	for _, item := range []struct {
+		table           any
+		keys, condition string
+	}{
+		{&model.TrafficReport{}, "node_id, report_id", "created_at < ?"},
+		{&model.TrafficHourlyStat{}, "user_id, node_id, hour", "hour < ?"},
+	} {
+		for {
+			ids := s.db.Model(item.table).Select(item.keys).Where(item.condition, cutoff).Limit(500)
+			r := s.db.Where("("+item.keys+") IN (?)", ids).Delete(item.table)
+			if r.Error != nil {
+				return r.Error
+			}
+			if r.RowsAffected < 500 {
+				break
+			}
+		}
 	}
-	return s.db.Where("hour < ?", cutoff).Delete(&model.TrafficHourlyStat{}).Error
+	return nil
 }
 
 // GetOverview computes dashboard statistics: node/user counts (total +

@@ -166,7 +166,9 @@ const (
 )
 
 type SystemConfigService struct {
-	db *gorm.DB
+	periodMu sync.RWMutex
+	onChange func(map[string]string)
+	db       *gorm.DB
 
 	// cache holds the full key/value set in process memory so that hot paths
 	// (CORS middleware, token issuance, order payment) never read the database
@@ -325,9 +327,14 @@ func (s *SystemConfigService) GetPasswordPolicy() PasswordPolicy {
 	return def
 }
 
+// OnChange installs a startup hook for post-commit scheduling.
+func (s *SystemConfigService) OnChange(fn func(map[string]string)) { s.onChange = fn }
+
 // SetAll upserts all key/value pairs in a single transaction, then rewarms the
 // in-memory cache so the next read sees the new values (hot-apply).
 func (s *SystemConfigService) SetAll(values map[string]string) error {
+	s.periodMu.Lock()
+	defer s.periodMu.Unlock()
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		for k, v := range values {
 			if err := tx.Save(&model.SystemConfig{Key: k, Value: v}).Error; err != nil {
@@ -338,7 +345,13 @@ func (s *SystemConfigService) SetAll(values map[string]string) error {
 	}); err != nil {
 		return err
 	}
-	return s.refreshCache()
+	if err := s.refreshCache(); err != nil {
+		return err
+	}
+	if s.onChange != nil {
+		s.onChange(values)
+	}
+	return nil
 }
 
 // Get returns a single SystemConfig value by key, served from the in-memory cache.

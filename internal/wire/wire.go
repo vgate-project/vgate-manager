@@ -95,6 +95,7 @@ type User struct {
 // entry point the traffic was measured on (a virtual child of the reporting
 // node, matched by Reality short ID); empty means the reporting node itself.
 type UserTraffic struct {
+	Minute int64  `json:"minute,omitempty"` // Unix minute of observation. Zero means a legacy delta.
 	Email  string `json:"email"`
 	NodeID string `json:"node_id,omitempty"`
 	Up     int64  `json:"up"`
